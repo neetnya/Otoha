@@ -15,6 +15,7 @@ pub enum BottomBarAction {
     CycleMode,
     ToggleMute,
     Seek(f64),
+    VolumeDrag(f32),
     VolumeSet(f32),
     VolumeDelta(f32),
     OpenAudioProtection(f32, f32),
@@ -512,24 +513,33 @@ impl BottomBar {
         d2d.draw_svg_icon(icon, ir, None, Some((icon_color, stroke)));
     }
 
-    pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) -> (bool, Option<BottomBarAction>) {
         if self.drag == DragMode::Progress {
             let usable = (self.rect_progress.w - 32.0).max(1.0);
             self.drag_ratio = ((x - (self.rect_progress.x + 16.0)) / usable).clamp(0.0, 1.0) as f64;
-            return true;
+            return (true, None);
         }
         if self.drag == DragMode::Volume {
             let usable = (self.rect_volume.w - 10.0).max(1.0);
-            self.drag_volume = ((x - (self.rect_volume.x + 5.0)) / usable).clamp(0.0, 1.0);
-            return true;
+            let vol = ((x - (self.rect_volume.x + 5.0)) / usable).clamp(0.0, 1.0);
+            let changed = (vol - self.drag_volume).abs() >= 0.002;
+            self.drag_volume = vol;
+            return (
+                true,
+                if changed {
+                    Some(BottomBarAction::VolumeDrag(vol))
+                } else {
+                    None
+                },
+            );
         }
 
         let next = self.hit_test(x, y);
         if next != self.hover {
             self.hover = next;
-            return true;
+            return (true, None);
         }
-        false
+        (false, None)
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {

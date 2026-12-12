@@ -1,5 +1,7 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,18 +27,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_DBLCLKS, EN_CHANGE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, MINMAXINFO,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowPlacement, IsIconic, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    EN_CHANGE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, MINMAXINFO, SIZE_MINIMIZED,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_ACCEPTFILES, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::audio::player::{PlayMode, Player};
@@ -62,7 +64,9 @@ use crate::native::win32::{
 };
 use crate::ui::bottom_bar::{BottomBar, BottomBarAction};
 use crate::ui::d2d::{D2DRenderer, TextAlign, TextWeight};
-use crate::ui::desktop_lyrics::{DesktopLyricsWindow, DL_NOTIFY_HIDDEN};
+use crate::ui::desktop_lyrics::{
+    DesktopLyricsWindow, DL_CMD_FONT_CUSTOM, DL_NOTIFY_HIDDEN, DL_NOTIFY_SHOW_MENU,
+};
 use crate::ui::dialogs;
 use crate::ui::icons;
 use crate::ui::lyrics_pane::LyricsPane;
@@ -146,6 +150,30 @@ struct LyricsLoadResult {
     doc: LyricsDocument,
 }
 
+/// 延迟至退出 `main_wnd_proc` 后再在安全外层循环执行的模态操作（杜绝重入 `&mut` UB 与 UAF）。
+enum DeferredAction {
+    OpenGroupMenu(i32, i32),
+    OpenMoreMenu(i32, i32),
+    OpenSortMenu(i32, i32),
+    OpenTrackMenu {
+        screen_x: i32,
+        screen_y: i32,
+        clicked_path: String,
+        selected_paths: Vec<String>,
+    },
+    OpenAudioProtectionMenu(i32, i32),
+    OpenTrayMenu,
+    OpenDesktopLyricsMenu,
+    ImportFiles,
+    ImportFolder,
+    NewGroup,
+    RenameGroup,
+    DeleteGroup,
+    CleanInvalidFiles,
+    DeleteTrackFiles(Vec<String>),
+    ShowInfo(String, String),
+}
+
 pub struct MainWindow {
     hwnd: HWND,
     d2d: D2DRenderer,
@@ -185,6 +213,8 @@ pub struct MainWindow {
     // 异步回传队列（后台线程 -> 主窗口消息）
     pending_lyrics: Arc<Mutex<Option<LyricsLoadResult>>>,
     pending_imports: Arc<Mutex<Vec<ImportResult>>>,
+    deferred_actions: VecDeque<DeferredAction>,
+    destroyed: bool,
 
     // 窗口交互状态
     client_w_dip: f32,
@@ -303,7 +333,7 @@ impl MainWindow {
             let lyrics_pane = LyricsPane::new();
             let bottom_bar = BottomBar::new();
 
-            let mut app = Box::new(Self {
+            let app = Rc::new(RefCell::new(Self {
                 hwnd,
                 d2d,
                 edit_bg_brush,
@@ -334,6 +364,8 @@ impl MainWindow {
                 last_saved_position: -1.0,
                 pending_lyrics: Arc::new(Mutex::new(None)),
                 pending_imports: Arc::new(Mutex::new(Vec::new())),
+                deferred_actions: VecDeque::new(),
+                destroyed: false,
                 client_w_dip: init_w as f32 / dpi_scale,
                 client_h_dip: init_h as f32 / dpi_scale,
                 dpi_scale,
@@ -348,10 +380,13 @@ impl MainWindow {
                 rect_btn_min: RectF::default(),
                 rect_btn_max: RectF::default(),
                 rect_btn_close: RectF::default(),
-            });
+            }));
 
-            let app_ptr = &mut *app as *mut MainWindow;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                Rc::as_ptr(&app) as isize,
+            );
 
             // 触发一次框架重算（应用 WM_NCCALCSIZE 去除原生边框）
             let _ = SetWindowPos(
@@ -364,32 +399,42 @@ impl MainWindow {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
 
-            app.initialize_state(&cli);
-
-            let show_cmd = if app.config.window_maximized {
-                SW_MAXIMIZE
-            } else {
-                SW_SHOW
+            let show_cmd = {
+                let mut a = app.borrow_mut();
+                a.initialize_state(&cli);
+                if a.config.window_maximized {
+                    SW_MAXIMIZE
+                } else {
+                    SW_SHOW
+                }
             };
             let _ = ShowWindow(hwnd, show_cmd);
-            app.relayout();
-            app.invalidate();
-
-            // Win32 标准消息循环（在分发前拦截主窗口全局快捷键，确保焦点在搜索框时 Esc / Ctrl+O 等同样生效）
-            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            while windows::Win32::UI::WindowsAndMessaging::GetMessageW(
-                &mut msg,
-                HWND::default(),
-                0,
-                0,
-            )
-            .as_bool()
             {
-                if msg.message == WM_KEYDOWN && msg.hwnd == app.list_pane.search_hwnd() {
+                let mut a = app.borrow_mut();
+                a.relayout();
+                a.invalidate();
+            }
+
+            // Win32 标准消息循环（正确处理 GetMessageW <= 0，并在无借用外层循环统一执行模态菜单/弹窗）
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            loop {
+                drain_deferred_actions(&app);
+                let ret = windows::Win32::UI::WindowsAndMessaging::GetMessageW(
+                    &mut msg,
+                    HWND::default(),
+                    0,
+                    0,
+                )
+                .0;
+                if ret <= 0 {
+                    break;
+                }
+                let search_hwnd = app.borrow().list_pane.search_hwnd();
+                if msg.message == WM_KEYDOWN && msg.hwnd == search_hwnd {
                     let vk = msg.wParam.0 as u16;
                     let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                     if vk == VK_ESCAPE.0 || ctrl {
-                        if app.handle_key_down(vk) {
+                        if app.borrow_mut().handle_key_down(vk) {
                             continue;
                         }
                     }
@@ -699,10 +744,15 @@ impl MainWindow {
         self.save_config();
     }
 
+    fn defer(&mut self, action: DeferredAction) {
+        self.deferred_actions.push_back(action);
+    }
+
     fn new_group(&mut self) {
-        let Some(name) = dialogs::prompt(self.hwnd, "新建分组", "分组名称：", "新分组") else {
-            return;
-        };
+        self.defer(DeferredAction::NewGroup);
+    }
+
+    fn apply_new_group(&mut self, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
@@ -716,15 +766,10 @@ impl MainWindow {
     }
 
     fn rename_group(&mut self) {
-        let cur_name = self
-            .config
-            .current_group()
-            .map(|g| g.name.clone())
-            .unwrap_or_default();
-        let Some(name) = dialogs::prompt(self.hwnd, "重命名分组", "新的分组名称：", &cur_name)
-        else {
-            return;
-        };
+        self.defer(DeferredAction::RenameGroup);
+    }
+
+    fn apply_rename_group(&mut self, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
@@ -740,24 +785,23 @@ impl MainWindow {
     }
 
     fn delete_group(&mut self) {
+        self.defer(DeferredAction::DeleteGroup);
+    }
+
+    fn apply_delete_group_by_id(&mut self, group_id: &str) {
         if self.config.groups.len() <= 1 {
-            dialogs::show_info(self.hwnd, "无法删除", "至少要保留一个分组。");
             return;
         }
-        let idx = self.config.current_group_index();
-        let name = self.config.groups[idx].name.clone();
-        if !dialogs::confirm(
-            self.hwnd,
-            "删除分组",
-            &format!("确定删除分组「{name}」吗？\n（只从列表里移除，不会删除你的音乐文件）"),
-            "删除",
-        ) {
+        let Some(idx) = self.config.find_group_index(group_id) else {
             return;
-        }
+        };
+        let was_current = self.config.current_group_id.as_deref() == Some(group_id);
         self.config.groups.remove(idx);
-        self.stop_playback_and_clear_ui(true);
-        self.config.current_group_id = Some(self.config.groups[0].id.clone());
-        self.apply_current_group(false);
+        if was_current {
+            self.stop_playback_and_clear_ui(true);
+            self.config.current_group_id = Some(self.config.groups[0].id.clone());
+            self.apply_current_group(false);
+        }
         self.save_config();
     }
 
@@ -819,121 +863,13 @@ impl MainWindow {
     }
 
     fn clean_invalid_files(&mut self) {
-        let invalid: Vec<String> = self
-            .config
-            .current_group()
-            .map(|g| {
-                g.tracks
-                    .iter()
-                    .filter(|t| t.path.is_empty() || !Path::new(&t.path).exists())
-                    .map(|t| t.path.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if invalid.is_empty() {
-            self.list_pane.flash_status("没有失效的文件");
-            self.relayout();
-            self.invalidate();
-            return;
-        }
-
-        if !dialogs::confirm(
-            self.hwnd,
-            "清理失效文件",
-            &format!(
-                "当前分组有 {} 首文件已不存在，是否从列表移除？\n（不会删除任何磁盘文件）",
-                invalid.len()
-            ),
-            "清理",
-        ) {
-            return;
-        }
-
-        let count = invalid.len();
-        self.remove_tracks(&invalid);
-        self.list_pane
-            .flash_status(format!("已清理 {count} 首失效文件"));
-        self.relayout();
-        self.invalidate();
+        self.defer(DeferredAction::CleanInvalidFiles);
     }
 
     fn delete_track_files(&mut self, paths: &[String]) {
-        if paths.is_empty() {
-            return;
+        if !paths.is_empty() {
+            self.defer(DeferredAction::DeleteTrackFiles(paths.to_vec()));
         }
-        if paths.len() > 1
-            && !dialogs::confirm(
-                self.hwnd,
-                "删除文件",
-                &format!("将这 {} 首送进回收站？\n（可从回收站还原）", paths.len()),
-                "删除",
-            )
-        {
-            return;
-        }
-
-        let mut ok_paths = Vec::new();
-        let mut missing_paths = Vec::new();
-
-        for path in paths {
-            let is_playing = self
-                .player
-                .current_path()
-                .map(|p| p.eq_ignore_ascii_case(path))
-                .unwrap_or(false);
-
-            if !Path::new(path).exists() {
-                if is_playing {
-                    self.stop_playback_and_clear_ui(true);
-                }
-                missing_paths.push(path.clone());
-                continue;
-            }
-
-            if is_playing {
-                self.stop_playback_and_clear_ui(true);
-                // 等待音频线程释放文件句柄
-                thread::sleep(Duration::from_millis(40));
-            }
-
-            let res = delete_to_recycle_bin(path);
-            if res != 0 {
-                let name = Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                log::warn(&format!("送回收站失败: {name} (code {res})"));
-                dialogs::show_error(self.hwnd, "删除失败", &format!("无法将文件送进回收站：{name}"));
-                continue;
-            }
-            ok_paths.push(path.clone());
-        }
-
-        let all_removed: Vec<String> = ok_paths
-            .iter()
-            .chain(missing_paths.iter())
-            .cloned()
-            .collect();
-        if !all_removed.is_empty() {
-            self.remove_tracks(&all_removed);
-        }
-
-        if !ok_paths.is_empty() && !missing_paths.is_empty() {
-            self.list_pane.flash_status(format!(
-                "已送进回收站 {} 首，移除失效 {} 首",
-                ok_paths.len(),
-                missing_paths.len()
-            ));
-        } else if !ok_paths.is_empty() {
-            self.list_pane
-                .flash_status(format!("已送进回收站 {} 首", ok_paths.len()));
-        } else if !missing_paths.is_empty() {
-            self.list_pane
-                .flash_status(format!("已移除 {} 首失效项", missing_paths.len()));
-        }
-        self.relayout();
-        self.invalidate();
     }
 
     // ------------------------------------------------------------------
@@ -941,59 +877,11 @@ impl MainWindow {
     // ------------------------------------------------------------------
 
     fn import_files(&mut self) {
-        let files = dialogs::pick_audio_files(self.hwnd);
-        if !files.is_empty() {
-            self.import_paths_async(files, false);
-        }
+        self.defer(DeferredAction::ImportFiles);
     }
 
     fn import_folder(&mut self) {
-        let Some(folder) = dialogs::pick_folder(self.hwnd) else {
-            return;
-        };
-        let folder_name = Path::new(&folder)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| folder.clone());
-
-        let create_new = if let Some(cur) = self.config.current_group() {
-            match dialogs::choose(
-                self.hwnd,
-                "导入文件夹",
-                &format!(
-                    "把「{folder_name}」作为新分组，还是并入当前分组「{}」？",
-                    cur.name
-                ),
-                "新建分组",
-                "并入当前分组",
-            ) {
-                Some(v) => v,
-                None => return,
-            }
-        } else {
-            true
-        };
-
-        let kind = if create_new {
-            ImportKind::NewGroup {
-                group_name: if folder_name.is_empty() {
-                    "新分组".to_string()
-                } else {
-                    folder_name
-                },
-            }
-        } else {
-            ImportKind::AddToGroup {
-                group_id: self
-                    .config
-                    .current_group_id
-                    .clone()
-                    .unwrap_or_default(),
-                from_drop: false,
-            }
-        };
-
-        self.spawn_import_scan(vec![folder], kind);
+        self.defer(DeferredAction::ImportFolder);
     }
 
     fn import_paths_async(&mut self, paths: Vec<String>, from_drop: bool) {
@@ -1038,11 +926,10 @@ impl MainWindow {
             match res.kind {
                 ImportKind::NewGroup { group_name } => {
                     if res.tracks.is_empty() {
-                        dialogs::show_info(
-                            self.hwnd,
-                            "没有找到音频",
-                            "这个文件夹里没有找到支持的音频文件。",
-                        );
+                        self.defer(DeferredAction::ShowInfo(
+                            "没有找到音频".to_string(),
+                            "这个文件夹里没有找到支持的音频文件。".to_string(),
+                        ));
                         self.list_pane.flash_status("");
                         continue;
                     }
@@ -1072,15 +959,22 @@ impl MainWindow {
                         } else {
                             "所选内容里没有支持的音频文件。"
                         };
-                        dialogs::show_info(self.hwnd, "没有找到音频", tip);
+                        self.defer(DeferredAction::ShowInfo(
+                            "没有找到音频".to_string(),
+                            tip.to_string(),
+                        ));
                         self.list_pane.flash_status("");
                         continue;
                     }
-                    let count = res.tracks.len();
                     let meta_paths = self.add_tracks_to_group(&group_id, res.tracks);
+                    let added_count = meta_paths.len();
                     self.metadata_filler.enqueue(meta_paths);
                     self.save_config();
-                    self.list_pane.flash_status(format!("已导入 {count} 首"));
+                    if added_count > 0 {
+                        self.list_pane.flash_status(format!("已导入 {added_count} 首"));
+                    } else {
+                        self.list_pane.flash_status("所选曲目已在当前分组中");
+                    }
                 }
                 ImportKind::ExternalOpen {
                     first_existing_path,
@@ -1429,7 +1323,7 @@ impl MainWindow {
         }
 
         self.list_pane.flash_status(message);
-        self.play_next(false);
+        self.play_next_internal(false, true);
     }
 
     fn toggle_play_pause(&mut self) {
@@ -1473,13 +1367,17 @@ impl MainWindow {
     }
 
     fn play_next(&mut self, from_user: bool) {
+        self.play_next_internal(from_user, false);
+    }
+
+    fn play_next_internal(&mut self, from_user: bool, skip_repeat_one: bool) {
         if self.view.is_empty() {
             return;
         }
         if from_user {
             self.consecutive_failures = 0;
         }
-        if self.player.mode() == PlayMode::RepeatOne && !from_user {
+        if self.player.mode() == PlayMode::RepeatOne && !from_user && !skip_repeat_one {
             if let Some(p) = self.resolve_repeat_one_path() {
                 self.play_path(&p, true);
             }
@@ -1554,8 +1452,21 @@ impl MainWindow {
     }
 
     fn stop_playback_and_clear_ui(&mut self, clear_group_progress: bool) {
-        self.player.stop();
+        self.stop_playback_inner(clear_group_progress, false);
+    }
+
+    fn stop_playback_sync_and_clear_ui(&mut self, clear_group_progress: bool) {
+        self.stop_playback_inner(clear_group_progress, true);
+    }
+
+    fn stop_playback_inner(&mut self, clear_group_progress: bool, sync_wait: bool) {
+        if sync_wait {
+            self.player.stop_sync();
+        } else {
+            self.player.stop();
+        }
         self.active_track_path = None;
+        self.loading_lyrics_path = None;
         self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
         self.current_index = None;
         self.last_known_position = 0.0;
@@ -1657,23 +1568,44 @@ impl MainWindow {
     // 歌词与桌面歌词
     // ------------------------------------------------------------------
 
+    fn track_duration(&self, path: &str) -> f64 {
+        if let Some(t) = self.view.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
+            if t.duration.is_finite() && t.duration > 0.0 {
+                return t.duration;
+            }
+        }
+        for g in &self.config.groups {
+            if let Some(t) = g.tracks.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
+                if t.duration.is_finite() && t.duration > 0.0 {
+                    return t.duration;
+                }
+            }
+        }
+        0.0
+    }
+
     fn load_lyrics_async(&mut self, path: &str) {
         self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
         let gen = self.lyrics_generation;
         self.loading_lyrics_path = Some(path.to_string());
         let audio_path = path.to_string();
-        let duration = self.player.duration_seconds();
+        // 使用目标曲目自身的时长而非上一首残留的 player.duration_seconds()
+        let duration = self.track_duration(path);
         let slot = Arc::clone(&self.pending_lyrics);
         let raw_hwnd = self.hwnd.0 as isize;
 
         thread::spawn(move || {
             let doc = lyrics_finder::find(&audio_path, duration);
             if let Ok(mut g) = slot.lock() {
-                *g = Some(LyricsLoadResult {
-                    generation: gen,
-                    audio_path,
-                    doc,
-                });
+                // 单调代次保护：慢完成的旧曲歌词绝不覆写已到位的新曲歌词
+                let should_write = g.as_ref().map(|old| gen >= old.generation).unwrap_or(true);
+                if should_write {
+                    *g = Some(LyricsLoadResult {
+                        generation: gen,
+                        audio_path,
+                        doc,
+                    });
+                }
             }
             unsafe {
                 let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_APP_LYRICS_LOADED, None, None);
@@ -1766,6 +1698,10 @@ impl MainWindow {
     }
 
     fn on_desktop_lyrics_notify(&mut self, kind: usize) {
+        if kind == DL_NOTIFY_SHOW_MENU {
+            self.defer(DeferredAction::OpenDesktopLyricsMenu);
+            return;
+        }
         if let Some(ref dl) = self.desktop_lyrics {
             self.config.desktop_lyrics_left = Some(dl.left);
             self.config.desktop_lyrics_top = Some(dl.top);
@@ -1930,17 +1866,27 @@ impl MainWindow {
     }
 
     fn save_window_placement(&mut self) {
-        let max = self.is_maximized();
-        self.config.window_maximized = max;
-        if !max {
-            let mut rc = RECT::default();
-            unsafe {
-                if GetWindowRect(self.hwnd, &mut rc).is_ok() {
+        unsafe {
+            // 最小化时不覆写窗口位置与最大化状态，防止保存 (-32000, -32000) 哨兵坐标
+            if IsIconic(self.hwnd).as_bool() {
+                return;
+            }
+            let max = self.is_maximized();
+            self.config.window_maximized = max;
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                let rc = wp.rcNormalPosition;
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w >= 400 && h >= 300 {
                     let s = self.dpi_scale.max(1.0) as f64;
                     self.config.window_left = Some(rc.left as f64 / s);
                     self.config.window_top = Some(rc.top as f64 / s);
-                    self.config.window_width = (rc.right - rc.left) as f64 / s;
-                    self.config.window_height = (rc.bottom - rc.top) as f64 / s;
+                    self.config.window_width = w as f64 / s;
+                    self.config.window_height = h as f64 / s;
                 }
             }
         }
@@ -1986,108 +1932,13 @@ impl MainWindow {
         match action {
             TrackListAction::ActivateTrack(path) => self.play_path(&path, false),
             TrackListAction::OpenGroupMenu(sx, sy) => {
-                let cur_id = self.config.current_group_id.clone().unwrap_or_default();
-                let mut items: Vec<MenuItemSpec> = self
-                    .config
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        MenuItemSpec::action_checked(
-                            CMD_GROUP_SELECT_BASE + i as u32,
-                            format!("{}  ({})", g.name, g.tracks.len()),
-                            g.id == cur_id,
-                        )
-                    })
-                    .collect();
-                items.push(MenuItemSpec::Separator);
-                items.push(MenuItemSpec::action(CMD_GROUP_NEW, "新建分组…"));
-                items.push(MenuItemSpec::action(CMD_GROUP_RENAME, "重命名分组…"));
-                items.push(MenuItemSpec::action(CMD_GROUP_DELETE, "删除分组…"));
-
-                if let Some(cmd) = menu::show_popup_menu(self.hwnd, sx, sy, &items) {
-                    match cmd {
-                        CMD_GROUP_NEW => self.new_group(),
-                        CMD_GROUP_RENAME => self.rename_group(),
-                        CMD_GROUP_DELETE => self.delete_group(),
-                        c if c >= CMD_GROUP_SELECT_BASE => {
-                            let idx = (c - CMD_GROUP_SELECT_BASE) as usize;
-                            if let Some(g) = self.config.groups.get(idx) {
-                                let id = g.id.clone();
-                                self.switch_group(&id);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                self.defer(DeferredAction::OpenGroupMenu(sx, sy));
             }
             TrackListAction::OpenMoreMenu(sx, sy) => {
-                let items = vec![
-                    MenuItemSpec::action_shortcut(CMD_MORE_IMPORT_FILES, "导入文件…", "Ctrl+O"),
-                    MenuItemSpec::action_shortcut(
-                        CMD_MORE_IMPORT_FOLDER,
-                        "导入文件夹…",
-                        "Ctrl+Shift+O",
-                    ),
-                    MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_MORE_SHUFFLE, "打乱顺序"),
-                    MenuItemSpec::action(CMD_MORE_AUDIO_PROTECT, "护耳与音量上限…"),
-                    MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_MORE_CLEAN_INVALID, "清理失效文件…"),
-                    MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_MORE_NEW_GROUP, "新建分组…"),
-                ];
-                if let Some(cmd) = menu::show_popup_menu(self.hwnd, sx, sy, &items) {
-                    match cmd {
-                        CMD_MORE_IMPORT_FILES => self.import_files(),
-                        CMD_MORE_IMPORT_FOLDER => self.import_folder(),
-                        CMD_MORE_SHUFFLE => self.shuffle_group(),
-                        CMD_MORE_AUDIO_PROTECT => self.show_audio_protection_menu(sx, sy),
-                        CMD_MORE_CLEAN_INVALID => self.clean_invalid_files(),
-                        CMD_MORE_NEW_GROUP => self.new_group(),
-                        _ => {}
-                    }
-                }
+                self.defer(DeferredAction::OpenMoreMenu(sx, sy));
             }
             TrackListAction::OpenSortMenu(sx, sy) => {
-                let is_shuffled = self
-                    .config
-                    .current_group()
-                    .map(|g| g.is_shuffled())
-                    .unwrap_or(false);
-                let mut items: Vec<MenuItemSpec> = sorter::ALL_MODES
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &m)| {
-                        MenuItemSpec::action_checked(
-                            CMD_SORT_BASE + i as u32,
-                            sorter::display_name(m),
-                            !is_shuffled && self.config.sort_mode == m,
-                        )
-                    })
-                    .collect();
-                items.push(MenuItemSpec::Separator);
-                items.push(MenuItemSpec::action_checked(
-                    CMD_SORT_SHUFFLE,
-                    "打乱顺序",
-                    is_shuffled,
-                ));
-
-                if let Some(cmd) = menu::show_popup_menu(self.hwnd, sx, sy, &items) {
-                    if cmd == CMD_SORT_SHUFFLE {
-                        self.shuffle_group();
-                    } else if cmd >= CMD_SORT_BASE {
-                        let idx = (cmd - CMD_SORT_BASE) as usize;
-                        if let Some(&mode) = sorter::ALL_MODES.get(idx) {
-                            self.config.sort_mode = mode.to_string();
-                            if let Some(g) = self.config.current_group_mut() {
-                                g.shuffled_order = None;
-                            }
-                            self.rebuild_view();
-                            self.save_config();
-                        }
-                    }
-                }
+                self.defer(DeferredAction::OpenSortMenu(sx, sy));
             }
             TrackListAction::OpenTrackMenu {
                 screen_x,
@@ -2095,33 +1946,12 @@ impl MainWindow {
                 clicked_path,
                 selected_paths,
             } => {
-                let count = selected_paths.len().max(1);
-                let remove_label = if count > 1 {
-                    format!("从列表移除 {count} 首")
-                } else {
-                    "从列表移除".to_string()
-                };
-                let delete_label = if count > 1 {
-                    format!("删除这 {count} 个文件")
-                } else {
-                    "删除此文件".to_string()
-                };
-                let items = vec![
-                    MenuItemSpec::action(CMD_TRACK_PLAY, "播放"),
-                    MenuItemSpec::action(CMD_TRACK_REMOVE, remove_label),
-                    MenuItemSpec::action(CMD_TRACK_DELETE, delete_label),
-                    MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_TRACK_REVEAL, "在资源管理器中显示"),
-                ];
-                if let Some(cmd) = menu::show_popup_menu(self.hwnd, screen_x, screen_y, &items) {
-                    match cmd {
-                        CMD_TRACK_PLAY => self.play_path(&clicked_path, false),
-                        CMD_TRACK_REMOVE => self.remove_tracks(&selected_paths),
-                        CMD_TRACK_DELETE => self.delete_track_files(&selected_paths),
-                        CMD_TRACK_REVEAL => reveal_in_explorer(&clicked_path),
-                        _ => {}
-                    }
-                }
+                self.defer(DeferredAction::OpenTrackMenu {
+                    screen_x,
+                    screen_y,
+                    clicked_path,
+                    selected_paths,
+                });
             }
         }
     }
@@ -2134,6 +1964,14 @@ impl MainWindow {
             BottomBarAction::CycleMode => self.cycle_mode(),
             BottomBarAction::ToggleMute => self.toggle_mute(),
             BottomBarAction::Seek(sec) => self.seek_to(sec),
+            BottomBarAction::VolumeDrag(v) => {
+                self.config.volume_percent = (v * 100.0).round() as i32;
+                self.config.muted = false;
+                self.player.set_volume(v);
+                self.player.set_muted(false);
+                self.update_volume_ui();
+                self.invalidate();
+            }
             BottomBarAction::VolumeSet(v) => {
                 self.config.volume_percent = (v * 100.0).round() as i32;
                 self.config.muted = false;
@@ -2146,7 +1984,7 @@ impl MainWindow {
             BottomBarAction::VolumeDelta(d) => self.nudge_volume(d),
             BottomBarAction::OpenAudioProtection(x, y) => {
                 let (sx, sy) = self.client_to_screen_dip(x, y);
-                self.show_audio_protection_menu(sx, sy);
+                self.defer(DeferredAction::OpenAudioProtectionMenu(sx, sy));
             }
         }
     }
@@ -2202,254 +2040,6 @@ impl MainWindow {
             }
         }
         self.invalidate();
-    }
-
-    fn show_audio_protection_menu(&mut self, sx: i32, sy: i32) {
-        let dev = self
-            .player
-            .current_device()
-            .or_else(wasapi_out::default_device_info);
-        let live_vol = wasapi_out::default_device_volume();
-        let win_pct = live_vol
-            .map(|v| (v.scalar * 100.0).round().clamp(0.0, 100.0) as i32)
-            .or_else(|| self.player.windows_volume_percent());
-        let win_db = live_vol
-            .map(|v| v.db)
-            .or_else(|| self.player.windows_volume_db());
-
-        let dev_name = dev
-            .as_ref()
-            .map(|d| truncate_chars(&d.name, 20))
-            .unwrap_or_else(|| "默认输出设备".to_string());
-        let active_ceiling = dev
-            .as_ref()
-            .and_then(|d| self.config.device_ceilings.get(&d.id).copied())
-            .unwrap_or(self.config.default_new_device_ceiling)
-            .clamp(1, 100);
-
-        let status_right = match win_pct {
-            Some(w) if self.player.is_actively_capping() => format!(
-                "系统 {w}% (抵消 {:.0}dB)",
-                self.player.active_compensation_db()
-            ),
-            Some(w) => format!("系统 {w}%"),
-            None => {
-                if active_ceiling < 100 {
-                    format!("封顶 {active_ceiling}%")
-                } else {
-                    "不限".to_string()
-                }
-            }
-        };
-
-        let mut items = Vec::new();
-        items.push(MenuItemSpec::Action {
-            id: 0,
-            label: format!("设备：{dev_name}"),
-            shortcut: Some(status_right),
-            checked: false,
-            enabled: false,
-        });
-        if let Some(w) = win_pct {
-            let lock_pct = w.clamp(1, 100);
-            items.push(MenuItemSpec::action(
-                CMD_PROTECT_LOCK_CURRENT,
-                format!("以当前系统音量封顶（{lock_pct}%）"),
-            ));
-        }
-        items.push(MenuItemSpec::Separator);
-        items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_CEILING_100,
-            "不限制（100%）",
-            active_ceiling >= 100,
-        ));
-        let custom_label = if active_ceiling < 100 {
-            format!("自定义上限（当前 {active_ceiling}%）…")
-        } else {
-            "自定义上限…".to_string()
-        };
-        items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_CEILING_CUSTOM,
-            custom_label,
-            active_ceiling < 100,
-        ));
-        items.push(MenuItemSpec::Separator);
-        items.push(MenuItemSpec::action(
-            CMD_PROTECT_DEFAULT_CEILING,
-            format!(
-                "新设备默认上限（当前 {}%）…",
-                self.config.default_new_device_ceiling
-            ),
-        ));
-        items.push(MenuItemSpec::action(
-            CMD_PROTECT_REF_DB,
-            format!("上限基准响度（当前 {} dB）…", self.config.ceiling_ref_db),
-        ));
-        items.push(MenuItemSpec::Separator);
-        items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_LIMITER,
-            "防爆耳实时软限幅",
-            self.config.limiter_enabled,
-        ));
-        items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_LOG_CURVE,
-            "听感对数音量曲线",
-            self.config.log_volume_curve,
-        ));
-
-        let Some(cmd) = menu::show_popup_menu(self.hwnd, sx, sy, &items) else {
-            return;
-        };
-
-        let mut new_device_ceiling: Option<(i32, Option<f32>)> = None;
-
-        if cmd == CMD_PROTECT_LOCK_CURRENT {
-            if let Some(w) = win_pct {
-                new_device_ceiling = Some((w.clamp(1, 100), win_db));
-            }
-        } else if cmd == CMD_PROTECT_CEILING_100 {
-            new_device_ceiling = Some((100, None));
-        } else if cmd == CMD_PROTECT_CEILING_CUSTOM {
-            let ref_db = self.config.ceiling_ref_db;
-            let prompt_msg = format!(
-                "为「{dev_name}」设置最大入耳上限（1 ~ 100，按 {ref_db} dB × X% 计算）：\n轻歌可拉高系统音量直到触及此天花板；达到后继续调高系统音量不会更响。"
-            );
-            if let Some(val) = dialogs::prompt(
-                self.hwnd,
-                "自定义设备音量上限",
-                &prompt_msg,
-                &active_ceiling.to_string(),
-            ) {
-                match val.trim().trim_end_matches('%').parse::<i32>() {
-                    Ok(n) if (1..=100).contains(&n) => {
-                        let calibrated = if win_pct == Some(n) { win_db } else { None };
-                        new_device_ceiling = Some((n, calibrated));
-                    }
-                    _ => {
-                        dialogs::show_info(self.hwnd, "输入无效", "请输入 1 到 100 之间的整数。");
-                        return;
-                    }
-                }
-            } else {
-                return;
-            }
-        }
-
-        if let Some((pct, calibrated_db)) = new_device_ceiling {
-            if let Some(ref d) = dev {
-                self.config.device_ceilings.insert(d.id.clone(), pct);
-                self.config.device_names.insert(d.id.clone(), d.name.clone());
-                if let Some(db) = calibrated_db.filter(|v| v.is_finite()) {
-                    self.config.device_ceiling_dbs.insert(d.id.clone(), db);
-                } else {
-                    self.config.device_ceiling_dbs.remove(&d.id);
-                }
-            } else {
-                self.config.default_new_device_ceiling = pct;
-            }
-            self.sync_audio_protection();
-            self.save_config();
-            let tip = if pct < 100 {
-                format!("「{dev_name}」已封顶在系统 {pct}%（拉高系统音量也不会更响）")
-            } else {
-                format!("「{dev_name}」已解除音量上限")
-            };
-            self.list_pane.flash_status(tip);
-            self.relayout();
-            self.invalidate();
-            return;
-        }
-
-        match cmd {
-            CMD_PROTECT_DEFAULT_CEILING => {
-                let prompt_msg = "插入未配置过的新耳机/音箱时默认使用的系统音量上限（1 ~ 100）：\n超过此值会自动反向抵消，推荐 6 ~ 15。";
-                if let Some(val) = dialogs::prompt(
-                    self.hwnd,
-                    "新设备默认安全上限",
-                    prompt_msg,
-                    &self.config.default_new_device_ceiling.to_string(),
-                ) {
-                    match val.trim().trim_end_matches('%').parse::<i32>() {
-                        Ok(n) if (1..=100).contains(&n) => {
-                            self.config.default_new_device_ceiling = n;
-                            self.sync_audio_protection();
-                            self.save_config();
-                            self.list_pane
-                                .flash_status(format!("新设备默认上限已设为系统 {n}%"));
-                            self.relayout();
-                            self.invalidate();
-                        }
-                        _ => {
-                            dialogs::show_info(
-                                self.hwnd,
-                                "输入无效",
-                                "请输入 1 到 100 之间的整数。",
-                            );
-                        }
-                    }
-                }
-            }
-            CMD_PROTECT_REF_DB => {
-                let prompt_msg = "设置上限公式「基准 dB × 上限% = 最大入耳响度」的基准响度（60 ~ 110 dB）：\n默认 90 dB；调高基准会放宽上限，调低基准会更保守。";
-                if let Some(val) = dialogs::prompt(
-                    self.hwnd,
-                    "上限基准响度",
-                    prompt_msg,
-                    &self.config.ceiling_ref_db.to_string(),
-                ) {
-                    let cleaned = val
-                        .trim()
-                        .trim_end_matches("dB")
-                        .trim_end_matches("db")
-                        .trim_end_matches("DB")
-                        .trim();
-                    match cleaned.parse::<i32>() {
-                        Ok(n) if (60..=110).contains(&n) => {
-                            self.config.ceiling_ref_db = n;
-                            self.sync_audio_protection();
-                            self.save_config();
-                            self.list_pane.flash_status(format!(
-                                "上限基准响度已设为 {n} dB（按 {n} dB × 上限% 封顶）"
-                            ));
-                            self.relayout();
-                            self.invalidate();
-                        }
-                        _ => {
-                            dialogs::show_info(
-                                self.hwnd,
-                                "输入无效",
-                                "请输入 60 到 110 之间的整数。",
-                            );
-                        }
-                    }
-                }
-            }
-            CMD_PROTECT_LIMITER => {
-                self.config.limiter_enabled = !self.config.limiter_enabled;
-                self.sync_audio_protection();
-                self.save_config();
-                self.list_pane.flash_status(if self.config.limiter_enabled {
-                    "已开启防爆耳实时软限幅"
-                } else {
-                    "已关闭防爆耳实时软限幅"
-                });
-                self.relayout();
-                self.invalidate();
-            }
-            CMD_PROTECT_LOG_CURVE => {
-                self.config.log_volume_curve = !self.config.log_volume_curve;
-                self.sync_audio_protection();
-                self.save_config();
-                self.list_pane.flash_status(if self.config.log_volume_curve {
-                    "已开启听感对数音量曲线"
-                } else {
-                    "已切换为线性音量曲线"
-                });
-                self.relayout();
-                self.invalidate();
-            }
-            _ => {}
-        }
     }
 
     // ------------------------------------------------------------------
@@ -2557,6 +2147,9 @@ impl MainWindow {
                 return Some(LRESULT(0));
             }
             WM_SIZE => {
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    return Some(LRESULT(0));
+                }
                 self.relayout();
                 self.render();
                 let search = self.list_pane.search_hwnd();
@@ -2631,7 +2224,11 @@ impl MainWindow {
                     self.caption_hover = next_cap;
                     dirty = true;
                 }
-                dirty |= self.bottom_bar.on_mouse_move(x, y);
+                let (bb_dirty, bb_act) = self.bottom_bar.on_mouse_move(x, y);
+                dirty |= bb_dirty;
+                if let Some(act) = bb_act {
+                    self.handle_bottom_bar_action(act);
+                }
                 dirty |= self.list_pane.on_mouse_move(x, y);
                 if self.config.show_lyrics_pane {
                     dirty |= self.lyrics_pane.on_mouse_move(x, y);
@@ -2704,7 +2301,8 @@ impl MainWindow {
                                 let _ = ShowWindow(self.hwnd, cmd);
                             }
                             CaptionBtn::Close => {
-                                // 点关闭最小化到托盘继续播放
+                                // 点关闭最小化到托盘继续播放（隐藏前保存正常窗口几何）
+                                self.save_window_placement();
                                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                                 self.save_config();
                             }
@@ -2762,7 +2360,7 @@ impl MainWindow {
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let (sx, sy) = self.client_to_screen_dip(x, y);
                 if self.bottom_bar.on_right_click(x, y) {
-                    self.show_audio_protection_menu(sx, sy);
+                    self.defer(DeferredAction::OpenAudioProtectionMenu(sx, sy));
                     return Some(LRESULT(0));
                 }
                 if let Some(act) = self.list_pane.on_right_click(x, y, sx, sy) {
@@ -2847,37 +2445,7 @@ impl MainWindow {
                 if ev == WM_LBUTTONUP {
                     bring_to_front(self.hwnd);
                 } else if ev == WM_RBUTTONUP {
-                    let locked = self
-                        .desktop_lyrics
-                        .as_ref()
-                        .map(|d| d.is_locked())
-                        .unwrap_or(self.config.desktop_lyrics_locked);
-                    if let Some(cmd) = self.tray.show_context_menu(
-                        self.player.is_playing(),
-                        self.player.mode(),
-                        self.config.desktop_lyrics_visible,
-                        locked,
-                    ) {
-                        match cmd {
-                            TRAY_CMD_SHOW => bring_to_front(self.hwnd),
-                            TRAY_CMD_PLAY_PAUSE => self.toggle_play_pause(),
-                            TRAY_CMD_PREV => self.play_previous(),
-                            TRAY_CMD_NEXT => self.play_next(true),
-                            TRAY_CMD_MODE => self.cycle_mode(),
-                            TRAY_CMD_DESKTOP_LYRICS => self.toggle_desktop_lyrics(),
-                            TRAY_CMD_LOCK_LYRICS => {
-                                let next_lock = !locked;
-                                self.config.desktop_lyrics_locked = next_lock;
-                                if let Some(ref mut dl) = self.desktop_lyrics {
-                                    dl.set_locked(next_lock, false);
-                                }
-                                self.save_config();
-                                self.update_tray_state();
-                            }
-                            TRAY_CMD_EXIT => self.exit_application(),
-                            _ => {}
-                        }
-                    }
+                    self.defer(DeferredAction::OpenTrayMenu);
                 }
                 return Some(LRESULT(0));
             }
@@ -2942,12 +2510,23 @@ impl MainWindow {
             }
             WM_CLOSE => {
                 if !self.really_exit {
+                    self.save_window_placement();
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     self.save_config();
                     return Some(LRESULT(0));
                 }
             }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    self.save_window_placement();
+                    self.save_config();
+                    crate::core::config::flush_async_saves();
+                }
+                return Some(LRESULT(0));
+            }
             WM_DESTROY => {
+                self.destroyed = true;
+                self.deferred_actions.clear();
                 let _ = KillTimer(self.hwnd, TIMER_PLAYBACK);
                 let _ = KillTimer(self.hwnd, TIMER_ANIMATION);
                 self.metadata_filler.cancel();
@@ -3136,16 +2715,809 @@ fn resolve_initial_placement(
     (x, y)
 }
 
+/// 在主消息循环外层、无任何 `MainWindow` 借用时统一执行所有模态菜单/弹窗/文件选择框，
+/// 彻底杜绝窗口过程重入 `&mut` 别名 UB、弹窗期间状态撕裂与 UAF。
+fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
+    loop {
+        let next = {
+            let mut a = app.borrow_mut();
+            if a.destroyed {
+                return;
+            }
+            a.deferred_actions.pop_front()
+        };
+        let Some(action) = next else {
+            return;
+        };
+
+        match action {
+            DeferredAction::OpenGroupMenu(sx, sy) => {
+                let (hwnd, group_ids, items) = {
+                    let a = app.borrow();
+                    let cur_id = a.config.current_group_id.clone().unwrap_or_default();
+                    let ids: Vec<String> = a.config.groups.iter().map(|g| g.id.clone()).collect();
+                    let mut items: Vec<MenuItemSpec> = a
+                        .config
+                        .groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| {
+                            MenuItemSpec::action_checked(
+                                CMD_GROUP_SELECT_BASE + i as u32,
+                                format!("{}  ({})", g.name, g.tracks.len()),
+                                g.id == cur_id,
+                            )
+                        })
+                        .collect();
+                    items.push(MenuItemSpec::Separator);
+                    items.push(MenuItemSpec::action(CMD_GROUP_NEW, "新建分组…"));
+                    items.push(MenuItemSpec::action(CMD_GROUP_RENAME, "重命名分组…"));
+                    items.push(MenuItemSpec::action(CMD_GROUP_DELETE, "删除分组…"));
+                    (a.hwnd, ids, items)
+                };
+                if let Some(cmd) = menu::show_popup_menu(hwnd, sx, sy, &items) {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    match cmd {
+                        CMD_GROUP_NEW => a.defer(DeferredAction::NewGroup),
+                        CMD_GROUP_RENAME => a.defer(DeferredAction::RenameGroup),
+                        CMD_GROUP_DELETE => a.defer(DeferredAction::DeleteGroup),
+                        c if c >= CMD_GROUP_SELECT_BASE => {
+                            let idx = (c - CMD_GROUP_SELECT_BASE) as usize;
+                            if let Some(id) = group_ids.get(idx) {
+                                a.switch_group(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DeferredAction::OpenMoreMenu(sx, sy) => {
+                let hwnd = app.borrow().hwnd;
+                let items = vec![
+                    MenuItemSpec::action_shortcut(CMD_MORE_IMPORT_FILES, "导入文件…", "Ctrl+O"),
+                    MenuItemSpec::action_shortcut(
+                        CMD_MORE_IMPORT_FOLDER,
+                        "导入文件夹…",
+                        "Ctrl+Shift+O",
+                    ),
+                    MenuItemSpec::Separator,
+                    MenuItemSpec::action(CMD_MORE_SHUFFLE, "打乱顺序"),
+                    MenuItemSpec::action(CMD_MORE_AUDIO_PROTECT, "护耳与音量上限…"),
+                    MenuItemSpec::Separator,
+                    MenuItemSpec::action(CMD_MORE_CLEAN_INVALID, "清理失效文件…"),
+                    MenuItemSpec::Separator,
+                    MenuItemSpec::action(CMD_MORE_NEW_GROUP, "新建分组…"),
+                ];
+                if let Some(cmd) = menu::show_popup_menu(hwnd, sx, sy, &items) {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    match cmd {
+                        CMD_MORE_IMPORT_FILES => a.defer(DeferredAction::ImportFiles),
+                        CMD_MORE_IMPORT_FOLDER => a.defer(DeferredAction::ImportFolder),
+                        CMD_MORE_SHUFFLE => a.shuffle_group(),
+                        CMD_MORE_AUDIO_PROTECT => {
+                            a.defer(DeferredAction::OpenAudioProtectionMenu(sx, sy))
+                        }
+                        CMD_MORE_CLEAN_INVALID => a.defer(DeferredAction::CleanInvalidFiles),
+                        CMD_MORE_NEW_GROUP => a.defer(DeferredAction::NewGroup),
+                        _ => {}
+                    }
+                }
+            }
+            DeferredAction::OpenSortMenu(sx, sy) => {
+                let (hwnd, items) = {
+                    let a = app.borrow();
+                    let is_shuffled = a
+                        .config
+                        .current_group()
+                        .map(|g| g.is_shuffled())
+                        .unwrap_or(false);
+                    let mut items: Vec<MenuItemSpec> = sorter::ALL_MODES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &m)| {
+                            MenuItemSpec::action_checked(
+                                CMD_SORT_BASE + i as u32,
+                                sorter::display_name(m),
+                                !is_shuffled && a.config.sort_mode == m,
+                            )
+                        })
+                        .collect();
+                    items.push(MenuItemSpec::Separator);
+                    items.push(MenuItemSpec::action_checked(
+                        CMD_SORT_SHUFFLE,
+                        "打乱顺序",
+                        is_shuffled,
+                    ));
+                    (a.hwnd, items)
+                };
+                if let Some(cmd) = menu::show_popup_menu(hwnd, sx, sy, &items) {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    if cmd == CMD_SORT_SHUFFLE {
+                        a.shuffle_group();
+                    } else if cmd >= CMD_SORT_BASE {
+                        let idx = (cmd - CMD_SORT_BASE) as usize;
+                        if let Some(&mode) = sorter::ALL_MODES.get(idx) {
+                            a.config.sort_mode = mode.to_string();
+                            if let Some(g) = a.config.current_group_mut() {
+                                g.shuffled_order = None;
+                            }
+                            a.rebuild_view();
+                            a.save_config();
+                        }
+                    }
+                }
+            }
+            DeferredAction::OpenTrackMenu {
+                screen_x,
+                screen_y,
+                clicked_path,
+                selected_paths,
+            } => {
+                let hwnd = app.borrow().hwnd;
+                let count = selected_paths.len().max(1);
+                let remove_label = if count > 1 {
+                    format!("从列表移除 {count} 首")
+                } else {
+                    "从列表移除".to_string()
+                };
+                let delete_label = if count > 1 {
+                    format!("删除这 {count} 个文件")
+                } else {
+                    "删除此文件".to_string()
+                };
+                let items = vec![
+                    MenuItemSpec::action(CMD_TRACK_PLAY, "播放"),
+                    MenuItemSpec::action(CMD_TRACK_REMOVE, remove_label),
+                    MenuItemSpec::action(CMD_TRACK_DELETE, delete_label),
+                    MenuItemSpec::Separator,
+                    MenuItemSpec::action(CMD_TRACK_REVEAL, "在资源管理器中显示"),
+                ];
+                if let Some(cmd) = menu::show_popup_menu(hwnd, screen_x, screen_y, &items) {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    match cmd {
+                        CMD_TRACK_PLAY => a.play_path(&clicked_path, false),
+                        CMD_TRACK_REMOVE => a.remove_tracks(&selected_paths),
+                        CMD_TRACK_DELETE => a.defer(DeferredAction::DeleteTrackFiles(selected_paths)),
+                        CMD_TRACK_REVEAL => reveal_in_explorer(&clicked_path),
+                        _ => {}
+                    }
+                }
+            }
+            DeferredAction::OpenAudioProtectionMenu(sx, sy) => {
+                run_audio_protection_menu_deferred(app, sx, sy);
+            }
+            DeferredAction::OpenTrayMenu => {
+                let (hwnd, locked, items) = {
+                    let a = app.borrow();
+                    let locked = a
+                        .desktop_lyrics
+                        .as_ref()
+                        .map(|d| d.is_locked())
+                        .unwrap_or(a.config.desktop_lyrics_locked);
+                    let items = TrayIcon::build_context_menu_items(
+                        a.player.is_playing(),
+                        a.player.mode(),
+                        a.config.desktop_lyrics_visible,
+                        locked,
+                    );
+                    (a.hwnd, locked, items)
+                };
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                if let Some(cmd) = menu::show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    match cmd {
+                        TRAY_CMD_SHOW => bring_to_front(a.hwnd),
+                        TRAY_CMD_PLAY_PAUSE => a.toggle_play_pause(),
+                        TRAY_CMD_PREV => a.play_previous(),
+                        TRAY_CMD_NEXT => a.play_next(true),
+                        TRAY_CMD_MODE => a.cycle_mode(),
+                        TRAY_CMD_DESKTOP_LYRICS => a.toggle_desktop_lyrics(),
+                        TRAY_CMD_LOCK_LYRICS => {
+                            let next_lock = !locked;
+                            a.config.desktop_lyrics_locked = next_lock;
+                            if let Some(ref mut dl) = a.desktop_lyrics {
+                                dl.set_locked(next_lock, false);
+                            }
+                            a.save_config();
+                            a.update_tray_state();
+                        }
+                        TRAY_CMD_EXIT => a.exit_application(),
+                        _ => {}
+                    }
+                }
+            }
+            DeferredAction::OpenDesktopLyricsMenu => {
+                let dl_info = {
+                    let a = app.borrow();
+                    a.desktop_lyrics.as_ref().map(|dl| {
+                        (
+                            dl.hwnd(),
+                            dl.font_scale,
+                            dl.build_context_menu_items(),
+                        )
+                    })
+                };
+                let Some((dl_hwnd, font_scale, items)) = dl_info else {
+                    continue;
+                };
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                if let Some(cmd) = menu::show_popup_menu(dl_hwnd, pt.x, pt.y, &items) {
+                    let custom_val = if cmd == DL_CMD_FONT_CUSTOM {
+                        let init = format!("{}", (font_scale * 100.0).round() as i32);
+                        dialogs::prompt(
+                            HWND::default(),
+                            "字体大小",
+                            "输入百分比（50 ~ 300）：",
+                            &init,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    if let Some(ref mut dl) = a.desktop_lyrics {
+                        dl.apply_menu_command(cmd, custom_val.as_deref());
+                    }
+                }
+            }
+            DeferredAction::ImportFiles => {
+                let hwnd = app.borrow().hwnd;
+                let files = dialogs::pick_audio_files(hwnd);
+                if !files.is_empty() {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        a.import_paths_async(files, false);
+                    }
+                }
+            }
+            DeferredAction::ImportFolder => {
+                let hwnd = app.borrow().hwnd;
+                let Some(folder) = dialogs::pick_folder(hwnd) else {
+                    continue;
+                };
+                let folder_name = Path::new(&folder)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.clone());
+                let cur_group_name = app
+                    .borrow()
+                    .config
+                    .current_group()
+                    .map(|g| g.name.clone());
+                let create_new = if let Some(cur_name) = cur_group_name {
+                    match dialogs::choose(
+                        hwnd,
+                        "导入文件夹",
+                        &format!("把「{folder_name}」作为新分组，还是并入当前分组「{cur_name}」？"),
+                        "新建分组",
+                        "并入当前分组",
+                    ) {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    true
+                };
+                let mut a = app.borrow_mut();
+                if a.destroyed {
+                    return;
+                }
+                let kind = if create_new {
+                    ImportKind::NewGroup {
+                        group_name: if folder_name.is_empty() {
+                            "新分组".to_string()
+                        } else {
+                            folder_name
+                        },
+                    }
+                } else {
+                    ImportKind::AddToGroup {
+                        group_id: a.config.current_group_id.clone().unwrap_or_default(),
+                        from_drop: false,
+                    }
+                };
+                a.spawn_import_scan(vec![folder], kind);
+            }
+            DeferredAction::NewGroup => {
+                let hwnd = app.borrow().hwnd;
+                if let Some(name) = dialogs::prompt(hwnd, "新建分组", "分组名称：", "新分组") {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        a.apply_new_group(&name);
+                    }
+                }
+            }
+            DeferredAction::RenameGroup => {
+                let (hwnd, cur_name) = {
+                    let a = app.borrow();
+                    let name = a
+                        .config
+                        .current_group()
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                    (a.hwnd, name)
+                };
+                if let Some(name) = dialogs::prompt(hwnd, "重命名分组", "新的分组名称：", &cur_name)
+                {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        a.apply_rename_group(&name);
+                    }
+                }
+            }
+            DeferredAction::DeleteGroup => {
+                let (hwnd, can_delete, target_id, target_name) = {
+                    let a = app.borrow();
+                    let can = a.config.groups.len() > 1;
+                    let idx = a.config.current_group_index();
+                    let (id, name) = a
+                        .config
+                        .groups
+                        .get(idx)
+                        .map(|g| (g.id.clone(), g.name.clone()))
+                        .unwrap_or_default();
+                    (a.hwnd, can, id, name)
+                };
+                if !can_delete {
+                    dialogs::show_info(hwnd, "无法删除", "至少要保留一个分组。");
+                    continue;
+                }
+                if dialogs::confirm(
+                    hwnd,
+                    "删除分组",
+                    &format!(
+                        "确定删除分组「{target_name}」吗？\n（只从列表里移除，不会删除你的音乐文件）"
+                    ),
+                    "删除",
+                ) {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        a.apply_delete_group_by_id(&target_id);
+                    }
+                }
+            }
+            DeferredAction::CleanInvalidFiles => {
+                let (hwnd, invalid) = {
+                    let a = app.borrow();
+                    let list: Vec<String> = a
+                        .config
+                        .current_group()
+                        .map(|g| {
+                            g.tracks
+                                .iter()
+                                .filter(|t| t.path.is_empty() || !Path::new(&t.path).exists())
+                                .map(|t| t.path.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (a.hwnd, list)
+                };
+                if invalid.is_empty() {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        a.list_pane.flash_status("没有失效的文件");
+                        a.relayout();
+                        a.invalidate();
+                    }
+                    continue;
+                }
+                if dialogs::confirm(
+                    hwnd,
+                    "清理失效文件",
+                    &format!(
+                        "当前分组有 {} 首文件已不存在，是否从列表移除？\n（不会删除任何磁盘文件）",
+                        invalid.len()
+                    ),
+                    "清理",
+                ) {
+                    let mut a = app.borrow_mut();
+                    if !a.destroyed {
+                        let count = invalid.len();
+                        a.remove_tracks(&invalid);
+                        a.list_pane.flash_status(format!("已清理 {count} 首失效文件"));
+                        a.relayout();
+                        a.invalidate();
+                    }
+                }
+            }
+            DeferredAction::DeleteTrackFiles(paths) => {
+                if paths.is_empty() {
+                    continue;
+                }
+                let hwnd = app.borrow().hwnd;
+                if paths.len() > 1
+                    && !dialogs::confirm(
+                        hwnd,
+                        "删除文件",
+                        &format!("将这 {} 首送进回收站？\n（可从回收站还原）", paths.len()),
+                        "删除",
+                    )
+                {
+                    continue;
+                }
+
+                let mut ok_paths = Vec::new();
+                let mut missing_paths = Vec::new();
+
+                for path in &paths {
+                    let is_playing = {
+                        let a = app.borrow();
+                        if a.destroyed {
+                            return;
+                        }
+                        a.player
+                            .current_path()
+                            .map(|p| p.eq_ignore_ascii_case(path))
+                            .unwrap_or(false)
+                    };
+
+                    if !Path::new(path).exists() {
+                        if is_playing {
+                            app.borrow_mut().stop_playback_and_clear_ui(true);
+                        }
+                        missing_paths.push(path.clone());
+                        continue;
+                    }
+
+                    if is_playing {
+                        // 同步握手确保音频线程彻底释放文件句柄后再送回收站
+                        app.borrow_mut().stop_playback_sync_and_clear_ui(true);
+                    }
+
+                    let res = delete_to_recycle_bin(path);
+                    if res != 0 {
+                        let name = Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        log::warn(&format!("送回收站失败: {name} (code {res})"));
+                        dialogs::show_error(
+                            hwnd,
+                            "删除失败",
+                            &format!("无法将文件送进回收站：{name}"),
+                        );
+                        continue;
+                    }
+                    ok_paths.push(path.clone());
+                }
+
+                let mut a = app.borrow_mut();
+                if a.destroyed {
+                    return;
+                }
+                let all_removed: Vec<String> = ok_paths
+                    .iter()
+                    .chain(missing_paths.iter())
+                    .cloned()
+                    .collect();
+                if !all_removed.is_empty() {
+                    a.remove_tracks(&all_removed);
+                }
+
+                if !ok_paths.is_empty() && !missing_paths.is_empty() {
+                    a.list_pane.flash_status(format!(
+                        "已送进回收站 {} 首，移除失效 {} 首",
+                        ok_paths.len(),
+                        missing_paths.len()
+                    ));
+                } else if !ok_paths.is_empty() {
+                    a.list_pane
+                        .flash_status(format!("已送进回收站 {} 首", ok_paths.len()));
+                } else if !missing_paths.is_empty() {
+                    a.list_pane
+                        .flash_status(format!("已移除 {} 首失效项", missing_paths.len()));
+                }
+                a.relayout();
+                a.invalidate();
+            }
+            DeferredAction::ShowInfo(title, msg) => {
+                let hwnd = app.borrow().hwnd;
+                dialogs::show_info(hwnd, &title, &msg);
+            }
+        }
+    }
+}
+
+fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy: i32) {
+    let (hwnd, dev, dev_name, win_pct, win_db, active_ceiling, default_ceiling, ref_db, items) = {
+        let a = app.borrow();
+        let dev = a
+            .player
+            .current_device()
+            .or_else(wasapi_out::default_device_info);
+        let live_vol = wasapi_out::default_device_volume();
+        let win_pct = live_vol
+            .map(|v| (v.scalar * 100.0).round().clamp(0.0, 100.0) as i32)
+            .or_else(|| a.player.windows_volume_percent());
+        let win_db = live_vol
+            .map(|v| v.db)
+            .or_else(|| a.player.windows_volume_db());
+
+        let dev_name = dev
+            .as_ref()
+            .map(|d| truncate_chars(&d.name, 20))
+            .unwrap_or_else(|| "默认输出设备".to_string());
+        let active_ceiling = dev
+            .as_ref()
+            .and_then(|d| a.config.device_ceilings.get(&d.id).copied())
+            .unwrap_or(a.config.default_new_device_ceiling)
+            .clamp(1, 100);
+
+        let status_right = match win_pct {
+            Some(w) if a.player.is_actively_capping() => format!(
+                "系统 {w}% (抵消 {:.0}dB)",
+                a.player.active_compensation_db()
+            ),
+            Some(w) => format!("系统 {w}%"),
+            None => {
+                if active_ceiling < 100 {
+                    format!("封顶 {active_ceiling}%")
+                } else {
+                    "不限".to_string()
+                }
+            }
+        };
+
+        let mut items = Vec::new();
+        items.push(MenuItemSpec::Action {
+            id: 0,
+            label: format!("设备：{dev_name}"),
+            shortcut: Some(status_right),
+            checked: false,
+            enabled: false,
+        });
+        if let Some(w) = win_pct {
+            let lock_pct = w.clamp(1, 100);
+            items.push(MenuItemSpec::action(
+                CMD_PROTECT_LOCK_CURRENT,
+                format!("以当前系统音量封顶（{lock_pct}%）"),
+            ));
+        }
+        items.push(MenuItemSpec::Separator);
+        items.push(MenuItemSpec::action_checked(
+            CMD_PROTECT_CEILING_100,
+            "不限制（100%）",
+            active_ceiling >= 100,
+        ));
+        let custom_label = if active_ceiling < 100 {
+            format!("自定义上限（当前 {active_ceiling}%）…")
+        } else {
+            "自定义上限…".to_string()
+        };
+        items.push(MenuItemSpec::action_checked(
+            CMD_PROTECT_CEILING_CUSTOM,
+            custom_label,
+            active_ceiling < 100,
+        ));
+        items.push(MenuItemSpec::Separator);
+        items.push(MenuItemSpec::action(
+            CMD_PROTECT_DEFAULT_CEILING,
+            format!("新设备默认上限（当前 {}%）…", a.config.default_new_device_ceiling),
+        ));
+        items.push(MenuItemSpec::action(
+            CMD_PROTECT_REF_DB,
+            format!("上限基准响度（当前 {} dB）…", a.config.ceiling_ref_db),
+        ));
+        items.push(MenuItemSpec::Separator);
+        items.push(MenuItemSpec::action_checked(
+            CMD_PROTECT_LIMITER,
+            "防爆耳实时软限幅",
+            a.config.limiter_enabled,
+        ));
+        items.push(MenuItemSpec::action_checked(
+            CMD_PROTECT_LOG_CURVE,
+            "听感对数音量曲线",
+            a.config.log_volume_curve,
+        ));
+
+        (
+            a.hwnd,
+            dev,
+            dev_name,
+            win_pct,
+            win_db,
+            active_ceiling,
+            a.config.default_new_device_ceiling,
+            a.config.ceiling_ref_db,
+            items,
+        )
+    };
+
+    let Some(cmd) = menu::show_popup_menu(hwnd, sx, sy, &items) else {
+        return;
+    };
+
+    let mut new_device_ceiling: Option<(i32, Option<f32>)> = None;
+
+    if cmd == CMD_PROTECT_LOCK_CURRENT {
+        if let Some(w) = win_pct {
+            new_device_ceiling = Some((w.clamp(1, 100), win_db));
+        }
+    } else if cmd == CMD_PROTECT_CEILING_100 {
+        new_device_ceiling = Some((100, None));
+    } else if cmd == CMD_PROTECT_CEILING_CUSTOM {
+        let prompt_msg = format!(
+            "为「{dev_name}」设置最大入耳上限（1 ~ 100，按 {ref_db} dB × X% 计算）：\n轻歌可拉高系统音量直到触及此天花板；达到后继续调高系统音量不会更响。"
+        );
+        let Some(val) = dialogs::prompt(
+            hwnd,
+            "自定义设备音量上限",
+            &prompt_msg,
+            &active_ceiling.to_string(),
+        ) else {
+            return;
+        };
+        match val.trim().trim_end_matches('%').parse::<i32>() {
+            Ok(n) if (1..=100).contains(&n) => {
+                let calibrated = if win_pct == Some(n) { win_db } else { None };
+                new_device_ceiling = Some((n, calibrated));
+            }
+            _ => {
+                dialogs::show_info(hwnd, "输入无效", "请输入 1 到 100 之间的整数。");
+                return;
+            }
+        }
+    }
+
+    if let Some((pct, calibrated_db)) = new_device_ceiling {
+        let mut a = app.borrow_mut();
+        if a.destroyed {
+            return;
+        }
+        if let Some(ref d) = dev {
+            a.config.device_ceilings.insert(d.id.clone(), pct);
+            a.config.device_names.insert(d.id.clone(), d.name.clone());
+            if let Some(db) = calibrated_db.filter(|v| v.is_finite()) {
+                a.config.device_ceiling_dbs.insert(d.id.clone(), db);
+            } else {
+                a.config.device_ceiling_dbs.remove(&d.id);
+            }
+        } else {
+            a.config.default_new_device_ceiling = pct;
+        }
+        a.sync_audio_protection();
+        a.save_config();
+        let tip = if pct < 100 {
+            format!("「{dev_name}」已封顶在系统 {pct}%（拉高系统音量也不会更响）")
+        } else {
+            format!("「{dev_name}」已解除音量上限")
+        };
+        a.list_pane.flash_status(tip);
+        a.relayout();
+        a.invalidate();
+        return;
+    }
+
+    match cmd {
+        CMD_PROTECT_DEFAULT_CEILING => {
+            let prompt_msg = "插入未配置过的新耳机/音箱时默认使用的系统音量上限（1 ~ 100）：\n超过此值会自动反向抵消，推荐 6 ~ 15。";
+            if let Some(val) = dialogs::prompt(
+                hwnd,
+                "新设备默认安全上限",
+                prompt_msg,
+                &default_ceiling.to_string(),
+            ) {
+                match val.trim().trim_end_matches('%').parse::<i32>() {
+                    Ok(n) if (1..=100).contains(&n) => {
+                        let mut a = app.borrow_mut();
+                        if !a.destroyed {
+                            a.config.default_new_device_ceiling = n;
+                            a.sync_audio_protection();
+                            a.save_config();
+                            a.list_pane
+                                .flash_status(format!("新设备默认上限已设为系统 {n}%"));
+                            a.relayout();
+                            a.invalidate();
+                        }
+                    }
+                    _ => {
+                        dialogs::show_info(hwnd, "输入无效", "请输入 1 到 100 之间的整数。");
+                    }
+                }
+            }
+        }
+        CMD_PROTECT_REF_DB => {
+            let prompt_msg = "设置上限公式「基准 dB × 上限% = 最大入耳响度」的基准响度（60 ~ 110 dB）：\n默认 90 dB；调高基准会放宽上限，调低基准会更保守。";
+            if let Some(val) =
+                dialogs::prompt(hwnd, "上限基准响度", prompt_msg, &ref_db.to_string())
+            {
+                let cleaned = val
+                    .trim()
+                    .trim_end_matches("dB")
+                    .trim_end_matches("db")
+                    .trim_end_matches("DB")
+                    .trim();
+                match cleaned.parse::<i32>() {
+                    Ok(n) if (60..=110).contains(&n) => {
+                        let mut a = app.borrow_mut();
+                        if !a.destroyed {
+                            a.config.ceiling_ref_db = n;
+                            a.sync_audio_protection();
+                            a.save_config();
+                            a.list_pane.flash_status(format!(
+                                "上限基准响度已设为 {n} dB（按 {n} dB × 上限% 封顶）"
+                            ));
+                            a.relayout();
+                            a.invalidate();
+                        }
+                    }
+                    _ => {
+                        dialogs::show_info(hwnd, "输入无效", "请输入 60 到 110 之间的整数。");
+                    }
+                }
+            }
+        }
+        CMD_PROTECT_LIMITER => {
+            let mut a = app.borrow_mut();
+            if !a.destroyed {
+                a.config.limiter_enabled = !a.config.limiter_enabled;
+                let msg = if a.config.limiter_enabled {
+                    "已开启防爆耳实时软限幅"
+                } else {
+                    "已关闭防爆耳实时软限幅"
+                };
+                a.sync_audio_protection();
+                a.save_config();
+                a.list_pane.flash_status(msg);
+                a.relayout();
+                a.invalidate();
+            }
+        }
+        CMD_PROTECT_LOG_CURVE => {
+            let mut a = app.borrow_mut();
+            if !a.destroyed {
+                a.config.log_volume_curve = !a.config.log_volume_curve;
+                let msg = if a.config.log_volume_curve {
+                    "已开启听感对数音量曲线"
+                } else {
+                    "已切换为线性音量曲线"
+                };
+                a.sync_audio_protection();
+                a.save_config();
+                a.list_pane.flash_status(msg);
+                a.relayout();
+                a.invalidate();
+            }
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MainWindow;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<MainWindow>;
     if !ptr.is_null() {
-        if let Some(res) = (*ptr).handle_msg(msg, wparam, lparam) {
-            return res;
+        if let Ok(mut app) = (*ptr).try_borrow_mut() {
+            if let Some(res) = app.handle_msg(msg, wparam, lparam) {
+                return res;
+            }
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)

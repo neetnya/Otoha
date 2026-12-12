@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -23,11 +25,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    MoveWindow, RegisterClassW, SendMessageW, SetCursor, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTCAPTION, HTCLIENT, IDC_ARROW,
-    IDC_HAND, MSG, SW_SHOW, WINDOW_STYLE, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCPAINT, WM_NCHITTEST,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP,
+    MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTCAPTION, HTCLIENT,
+    IDC_ARROW, IDC_HAND, MSG, SW_SHOW, WINDOW_STYLE, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_NCPAINT, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP,
     WS_VISIBLE,
 };
 
@@ -36,7 +38,7 @@ use crate::ui::d2d::{D2DRenderer, TextAlign, TextWeight};
 use crate::ui::theme::{
     rgb, RectF, COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_ACCENT_PRESSED, COLOR_ACTIVE,
     COLOR_DANGER, COLOR_HOVER, COLOR_PANEL_ALT, COLOR_RAISED, COLOR_TEXT, COLOR_TEXT_DIM,
-    COLOR_WHITE, COLOR_WINDOW_BORDER, FONT_FAMILY_UI, GDI_PANEL, GDI_TEXT,
+    COLOR_WHITE, COLOR_WINDOW_BORDER, FONT_FAMILY_UI, GDI_PANEL_ALT, GDI_TEXT,
 };
 
 const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
@@ -377,7 +379,7 @@ fn run_dark_dialog(
         let (x, y) = center_on_owner_or_screen(owner, px_w, px_h);
         let _ = MoveWindow(hwnd, x, y, px_w, px_h, false);
 
-        let edit_bg_brush = CreateSolidBrush(GDI_PANEL);
+        let edit_bg_brush = CreateSolidBrush(GDI_PANEL_ALT);
         let face = to_wide(FONT_FAMILY_UI);
         let edit_font = CreateFontW(
             -(13.5 * scale).round() as i32,
@@ -422,7 +424,7 @@ fn run_dark_dialog(
             SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
         }
 
-        let mut state = Box::new(ModalDialogState {
+        let state = Box::new(RefCell::new(ModalDialogState {
             hwnd,
             d2d,
             scale,
@@ -442,12 +444,12 @@ fn run_dark_dialog(
             tracking: false,
             done: false,
             result: DialogResult::Cancelled,
-        });
+        }));
 
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
-            &mut *state as *mut ModalDialogState as isize,
+            &*state as *const RefCell<ModalDialogState> as isize,
         );
 
         let has_valid_owner = !owner.0.is_null();
@@ -465,17 +467,27 @@ fn run_dark_dialog(
         }
 
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while !state.borrow().done {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if ret <= 0 {
+                if ret == 0 {
+                    // 转发 WM_QUIT 给主消息循环，避免弹窗期间退出形成僵尸进程
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_RETURN.0 {
-                    let text = read_edit_text(state.edit_hwnd);
-                    state.result = DialogResult::Primary(text);
-                    state.done = true;
+                    let mut st = state.borrow_mut();
+                    let text = read_edit_text(st.edit_hwnd);
+                    st.result = DialogResult::Primary(text);
+                    st.done = true;
                     break;
                 } else if vk == VK_ESCAPE.0 {
-                    state.result = DialogResult::Cancelled;
-                    state.done = true;
+                    let mut st = state.borrow_mut();
+                    st.result = DialogResult::Cancelled;
+                    st.done = true;
                     break;
                 }
             }
@@ -488,10 +500,11 @@ fn run_dark_dialog(
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
-        let _ = DeleteObject(state.edit_bg_brush);
-        let _ = DeleteObject(state.edit_font);
+        let st = state.into_inner();
+        let _ = DeleteObject(st.edit_bg_brush);
+        let _ = DeleteObject(st.edit_font);
 
-        state.result
+        st.result
     }
 }
 
@@ -655,10 +668,10 @@ unsafe extern "system" fn dialog_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalDialogState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ModalDialogState>;
     if !ptr.is_null() {
-        let state = &mut *ptr;
-        match msg {
+        if let Ok(mut state) = (*ptr).try_borrow_mut() {
+            match msg {
             WM_NCACTIVATE => return LRESULT(1),
             WM_NCPAINT => return LRESULT(0),
             WM_ERASEBKGND => return LRESULT(1),
@@ -670,7 +683,7 @@ unsafe extern "system" fn dialog_wnd_proc(
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut _);
                 SetTextColor(hdc, GDI_TEXT);
-                SetBkColor(hdc, GDI_PANEL);
+                SetBkColor(hdc, GDI_PANEL_ALT);
                 return LRESULT(state.edit_bg_brush.0 as isize);
             }
             WM_NCHITTEST => {
@@ -765,6 +778,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 return LRESULT(0);
             }
             _ => {}
+        }
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)

@@ -1,5 +1,5 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HDC,
@@ -9,12 +9,12 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetCursorPos, RegisterWindowMessageW, HICON, ICONINFO,
+    CreateIconIndirect, DestroyIcon, RegisterWindowMessageW, HICON, ICONINFO,
 };
 
 use crate::audio::player::PlayMode;
 use crate::native::win32::{to_wide, WM_APP_TRAY_CALLBACK};
-use crate::ui::menu::{self, MenuItemSpec};
+use crate::ui::menu::MenuItemSpec;
 
 pub const TRAY_CMD_SHOW: u32 = 5001;
 pub const TRAY_CMD_PLAY_PAUSE: u32 = 5002;
@@ -139,20 +139,19 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(
-        &self,
+    pub fn build_context_menu_items(
         playing: bool,
         mode: PlayMode,
         desktop_lyrics_visible: bool,
         desktop_lyrics_locked: bool,
-    ) -> Option<u32> {
+    ) -> Vec<MenuItemSpec> {
         let mode_name = match mode {
             PlayMode::Sequential => "顺序播放",
             PlayMode::RepeatList => "列表循环",
             PlayMode::RepeatOne => "单曲循环",
         };
 
-        let items = vec![
+        vec![
             MenuItemSpec::action(TRAY_CMD_SHOW, "显示窗口"),
             MenuItemSpec::Separator,
             MenuItemSpec::action(TRAY_CMD_PLAY_PAUSE, if playing { "暂停" } else { "播放" }),
@@ -178,13 +177,7 @@ impl TrayIcon {
             },
             MenuItemSpec::Separator,
             MenuItemSpec::action(TRAY_CMD_EXIT, "退出"),
-        ];
-
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
-        menu::show_popup_menu(self.owner_hwnd, pt.x, pt.y, &items)
+        ]
     }
 }
 
@@ -213,8 +206,17 @@ impl Drop for TrayIcon {
 
 fn write_tooltip(dst: &mut [u16; 128], text: &str) {
     dst.fill(0);
-    for (i, u) in text.encode_utf16().take(127).enumerate() {
-        dst[i] = u;
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut tmp);
+        if pos + units.len() > 127 {
+            break;
+        }
+        for &u in units.iter() {
+            dst[pos] = u;
+            pos += 1;
+        }
     }
 }
 
@@ -303,7 +305,9 @@ fn create_state_icon(playing: bool) -> HICON {
             }
         }
 
-        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, None);
+        // 32x32 1bpp 单色掩码每行 4 字节，共 128 字节，显式清零避免未初始化垃圾内存
+        let mask_bits = [0u8; (SIZE as usize / 8) * SIZE as usize];
+        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
         let info = ICONINFO {
             fIcon: windows::Win32::Foundation::BOOL(1),
             xHotspot: 0,

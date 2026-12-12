@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -19,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW,
-    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA,
+    IDC_ARROW, MSG, SW_SHOW, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::native::win32::{dpi_scale_for_hwnd, get_work_area, to_wide};
@@ -102,6 +104,7 @@ struct PopupMenuState {
     done: bool,
     selected_cmd: Option<u32>,
     in_submenu: bool,
+    pending_submenu: Option<(i32, i32, Vec<MenuItemSpec>)>,
 }
 
 /// 同步弹出纯深色无白边自绘菜单窗口（自动防出屏、支持子菜单与键盘导航），返回用户点击的命令 ID。
@@ -174,7 +177,7 @@ pub fn show_popup_menu(
             std::mem::size_of_val(&corner) as u32,
         );
 
-        let mut state = Box::new(PopupMenuState {
+        let state = Box::new(RefCell::new(PopupMenuState {
             hwnd,
             scale,
             width,
@@ -187,12 +190,13 @@ pub fn show_popup_menu(
             done: false,
             selected_cmd: None,
             in_submenu: false,
-        });
+            pending_submenu: None,
+        }));
 
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
-            &mut *state as *mut PopupMenuState as isize,
+            &*state as *const RefCell<PopupMenuState> as isize,
         );
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -200,23 +204,47 @@ pub fn show_popup_menu(
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while !state.borrow().done {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if ret <= 0 {
+                if ret == 0 {
+                    // 转发 WM_QUIT 给外层主循环，避免吞掉退出信号形成僵尸进程
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             // 点击菜单外部任何位置立即关闭菜单
             if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN)
                 && msg.hwnd != hwnd
-                && !state.in_submenu
+                && !state.borrow().in_submenu
             {
-                state.done = true;
-                // 不吞掉主窗口上的点击，或者直接关闭即可
+                state.borrow_mut().done = true;
                 break;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+
+            // 子菜单延迟到退出 popup_menu_wnd_proc 后无借用时弹出，彻底避免 &mut 重入 UB
+            let next_sub = state.borrow_mut().pending_submenu.take();
+            if let Some((sx, sy, sub_items)) = next_sub {
+                state.borrow_mut().in_submenu = true;
+                let sub_cmd = show_popup_menu(hwnd, sx, sy, &sub_items);
+                let mut st = state.borrow_mut();
+                st.in_submenu = false;
+                if let Some(id) = sub_cmd {
+                    st.selected_cmd = Some(id);
+                    st.done = true;
+                } else {
+                    drop(st);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
-        state.selected_cmd
+        let selected = state.borrow().selected_cmd;
+        selected
     }
 }
 
@@ -374,17 +402,7 @@ impl PopupMenuState {
                 let row_y = self.rows.get(idx).map(|r| r.y).unwrap_or(0);
                 let sx = wrc.right - 2;
                 let sy = wrc.top + row_y;
-                self.in_submenu = true;
-                let sub_cmd = show_popup_menu(self.hwnd, sx, sy, &sub);
-                self.in_submenu = false;
-                if let Some(id) = sub_cmd {
-                    self.selected_cmd = Some(id);
-                    self.done = true;
-                } else {
-                    unsafe {
-                        let _ = SetForegroundWindow(self.hwnd);
-                    }
-                }
+                self.pending_submenu = Some((sx, sy, sub));
             }
             _ => {}
         }
@@ -569,10 +587,10 @@ unsafe extern "system" fn popup_menu_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupMenuState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupMenuState>;
     if !ptr.is_null() {
-        let state = &mut *ptr;
-        match msg {
+        if let Ok(mut state) = (*ptr).try_borrow_mut() {
+            match msg {
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -638,14 +656,15 @@ unsafe extern "system" fn popup_menu_wnd_proc(
                     return LRESULT(0);
                 }
             }
-            WM_ACTIVATE => {
-                let active = (wparam.0 & 0xFFFF) as u32;
-                if active == 0 && !state.in_submenu {
-                    state.done = true;
+                WM_ACTIVATE => {
+                    let active = (wparam.0 & 0xFFFF) as u32;
+                    if active == 0 && !state.in_submenu {
+                        state.done = true;
+                    }
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+                _ => {}
             }
-            _ => {}
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)

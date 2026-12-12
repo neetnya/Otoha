@@ -34,11 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
     GetWindowRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IDC_SIZENS, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IDC_SIZENS, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::core::config::Config;
@@ -47,8 +46,7 @@ use crate::native::win32::{
     dpi_scale_for_hwnd, get_virtual_screen_rect, get_work_area, set_click_through, set_tool_window,
     set_topmost, to_wide, WM_APP_DESKTOP_LYRICS_CMD,
 };
-use crate::ui::dialogs;
-use crate::ui::menu::{self, MenuItemSpec};
+use crate::ui::menu::MenuItemSpec;
 use crate::ui::theme::{rgba, COLOR_BLACK, COLOR_WHITE, FONT_FAMILY_LYRICS};
 
 const WIDTH_RATIO: f64 = 0.60;
@@ -61,17 +59,18 @@ const DEFAULT_TOP_GAP: f64 = 60.0;
 const TIMER_MARQUEE: usize = 2001;
 
 // 桌面歌词右键菜单命令 ID
-const CMD_FONT_UP_SMALL: u32 = 4001;
-const CMD_FONT_DOWN_SMALL: u32 = 4002;
-const CMD_FONT_UP_LARGE: u32 = 4003;
-const CMD_FONT_DOWN_LARGE: u32 = 4004;
-const CMD_FONT_CUSTOM: u32 = 4005;
-const CMD_TOGGLE_LOCK: u32 = 4006;
-const CMD_HIDE: u32 = 4007;
+pub const DL_CMD_FONT_UP_SMALL: u32 = 4001;
+pub const DL_CMD_FONT_DOWN_SMALL: u32 = 4002;
+pub const DL_CMD_FONT_UP_LARGE: u32 = 4003;
+pub const DL_CMD_FONT_DOWN_LARGE: u32 = 4004;
+pub const DL_CMD_FONT_CUSTOM: u32 = 4005;
+pub const DL_CMD_TOGGLE_LOCK: u32 = 4006;
+pub const DL_CMD_HIDE: u32 = 4007;
 
 // 通知主窗口的事件类型（放 WPARAM）
 pub const DL_NOTIFY_CHANGED: usize = 1;
 pub const DL_NOTIFY_HIDDEN: usize = 2;
+pub const DL_NOTIFY_SHOW_MENU: usize = 3;
 
 /// 自定义 DirectWrite 文本渲染器：提取字形矢量轮廓，先用圆角黑色描边，再覆盖白色填充。
 /// 与原 WPF 版 OutlinedTextBlock 的视觉效果完全一致。
@@ -267,6 +266,7 @@ pub struct DesktopLyricsWindow {
     drag_start_top: f64,
     drag_start_height: f64,
     drag_start_bottom: f64,
+    hover_resize_cursor: bool,
 }
 
 impl DesktopLyricsWindow {
@@ -368,6 +368,7 @@ impl DesktopLyricsWindow {
                 drag_start_top: 0.0,
                 drag_start_height: 92.0,
                 drag_start_bottom: 152.0,
+                hover_resize_cursor: false,
             });
 
             SetWindowLongPtrW(
@@ -875,53 +876,52 @@ impl DesktopLyricsWindow {
         let _ = layout.Draw(None, &renderer, origin_x, origin_y);
     }
 
-    fn show_context_menu(&mut self) {
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
 
-        let items = vec![
+    pub fn build_context_menu_items(&self) -> Vec<MenuItemSpec> {
+        vec![
             MenuItemSpec::Submenu {
                 label: "字体大小".to_string(),
                 items: vec![
-                    MenuItemSpec::action(CMD_FONT_UP_SMALL, "稍大一点"),
-                    MenuItemSpec::action(CMD_FONT_DOWN_SMALL, "稍小一点"),
+                    MenuItemSpec::action(DL_CMD_FONT_UP_SMALL, "稍大一点"),
+                    MenuItemSpec::action(DL_CMD_FONT_DOWN_SMALL, "稍小一点"),
                     MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_FONT_UP_LARGE, "大很多"),
-                    MenuItemSpec::action(CMD_FONT_DOWN_LARGE, "小很多"),
+                    MenuItemSpec::action(DL_CMD_FONT_UP_LARGE, "大很多"),
+                    MenuItemSpec::action(DL_CMD_FONT_DOWN_LARGE, "小很多"),
                     MenuItemSpec::Separator,
-                    MenuItemSpec::action(CMD_FONT_CUSTOM, "输入百分比…"),
+                    MenuItemSpec::action(DL_CMD_FONT_CUSTOM, "输入百分比…"),
                 ],
             },
             MenuItemSpec::Separator,
-            MenuItemSpec::action(CMD_TOGGLE_LOCK, if self.locked { "解锁" } else { "锁定" }),
+            MenuItemSpec::action(
+                DL_CMD_TOGGLE_LOCK,
+                if self.locked { "解锁" } else { "锁定" },
+            ),
             MenuItemSpec::Separator,
-            MenuItemSpec::action(CMD_HIDE, "隐藏桌面歌词"),
-        ];
+            MenuItemSpec::action(DL_CMD_HIDE, "隐藏桌面歌词"),
+        ]
+    }
 
-        let Some(cmd) = menu::show_popup_menu(self.hwnd, pt.x, pt.y, &items) else {
-            return;
-        };
-
+    pub fn apply_menu_command(&mut self, cmd: u32, custom_font_val: Option<&str>) {
         match cmd {
-            CMD_FONT_UP_SMALL => self.set_font_scale(self.font_scale * 1.1),
-            CMD_FONT_DOWN_SMALL => self.set_font_scale(self.font_scale / 1.1),
-            CMD_FONT_UP_LARGE => self.set_font_scale(self.font_scale * 1.35),
-            CMD_FONT_DOWN_LARGE => self.set_font_scale(self.font_scale / 1.35),
-            CMD_FONT_CUSTOM => {
-                let init = format!("{}", (self.font_scale * 100.0).round() as i32);
-                if let Some(val) =
-                    dialogs::prompt(HWND::default(), "字体大小", "输入百分比（50 ~ 300）：", &init)
-                {
+            DL_CMD_FONT_UP_SMALL => self.set_font_scale(self.font_scale * 1.1),
+            DL_CMD_FONT_DOWN_SMALL => self.set_font_scale(self.font_scale / 1.1),
+            DL_CMD_FONT_UP_LARGE => self.set_font_scale(self.font_scale * 1.35),
+            DL_CMD_FONT_DOWN_LARGE => self.set_font_scale(self.font_scale / 1.35),
+            DL_CMD_FONT_CUSTOM => {
+                if let Some(val) = custom_font_val {
                     let cleaned = val.trim().trim_end_matches('%');
                     if let Ok(pct) = cleaned.parse::<f64>() {
-                        self.set_font_scale(pct.clamp(50.0, 300.0) / 100.0);
+                        if pct.is_finite() {
+                            self.set_font_scale(pct.clamp(50.0, 300.0) / 100.0);
+                        }
                     }
                 }
             }
-            CMD_TOGGLE_LOCK => self.set_locked(!self.locked, true),
-            CMD_HIDE => {
+            DL_CMD_TOGGLE_LOCK => self.set_locked(!self.locked, true),
+            DL_CMD_HIDE => {
                 self.hide();
                 self.notify_owner(DL_NOTIFY_HIDDEN);
             }
@@ -930,6 +930,9 @@ impl DesktopLyricsWindow {
     }
 
     fn set_font_scale(&mut self, scale: f64) {
+        if !scale.is_finite() {
+            return;
+        }
         self.font_scale = scale.clamp(0.5, 3.0);
         self.measure_and_render();
         self.sync_marquee_timer();
@@ -1033,7 +1036,8 @@ impl DesktopLyricsWindow {
                     }
 
                     let local_y = (lparam.0 >> 16) as i16 as f64 / scale;
-                    let cursor_id = if local_y < 6.0 || local_y > self.height - 6.0 {
+                    self.hover_resize_cursor = local_y < 6.0 || local_y > self.height - 6.0;
+                    let cursor_id = if self.hover_resize_cursor {
                         IDC_SIZENS
                     } else {
                         IDC_SIZEALL
@@ -1042,6 +1046,21 @@ impl DesktopLyricsWindow {
                         SetCursor(c);
                     }
                     return Some(LRESULT(0));
+                }
+            }
+            WM_SETCURSOR => {
+                if !self.locked && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let cursor_id = if self.hover_resize_cursor
+                        || matches!(self.drag, DragAction::ResizeTop | DragAction::ResizeBottom)
+                    {
+                        IDC_SIZENS
+                    } else {
+                        IDC_SIZEALL
+                    };
+                    if let Ok(c) = LoadCursorW(None, cursor_id) {
+                        SetCursor(c);
+                    }
+                    return Some(LRESULT(1));
                 }
             }
             WM_MOUSELEAVE => {
@@ -1071,7 +1090,8 @@ impl DesktopLyricsWindow {
                 return Some(LRESULT(0));
             }
             WM_RBUTTONUP => {
-                self.show_context_menu();
+                // 不在窗口过程内直接跑嵌套模态菜单循环，通知主窗口在安全外层循环中弹出菜单（防重入与 UAF）
+                self.notify_owner(DL_NOTIFY_SHOW_MENU);
                 return Some(LRESULT(0));
             }
             _ => {}
