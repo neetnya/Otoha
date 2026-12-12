@@ -1,0 +1,11 @@
+pub mod bottom_bar;
+pub mod d2d;
+pub mod desktop_lyrics;
+pub mod dialogs;
+pub mod icons;
+pub mod lyrics_pane;
+pub mod main_window;
+pub mod menu;
+pub mod theme;
+pub mod track_list_pane;
+pub mod tray;
