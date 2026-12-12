@@ -62,9 +62,8 @@ pub fn pick_audio_files(owner: HWND) -> Vec<String> {
         let _ = dlg.SetTitle(PCWSTR(title.as_ptr()));
 
         let n1 = to_wide("音频文件");
-        let s1 = to_wide(
-            "*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.opus;*.wma;*.ape;*.aiff;*.aif;*.mp4",
-        );
+        let spec = crate::media::scanner::audio_filter_spec();
+        let s1 = to_wide(&spec);
         let n2 = to_wide("所有文件");
         let s2 = to_wide("*.*");
         let filters = [

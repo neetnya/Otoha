@@ -1,12 +1,21 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::core::paths;
 
-static LOG_STATE: Mutex<Option<PathBuf>> = Mutex::new(None);
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+struct LogWriter {
+    path: PathBuf,
+    file: File,
+    bytes: u64,
+}
+
+static LOG_STATE: Mutex<Option<LogWriter>> = Mutex::new(None);
 
 pub fn reset_path() {
     if let Ok(mut guard) = LOG_STATE.lock() {
@@ -26,43 +35,60 @@ pub fn error(msg: &str) {
     write_entry("ERROR", msg);
 }
 
-fn resolve_log_path() -> Option<PathBuf> {
-    let mut guard = LOG_STATE.lock().ok()?;
-    if let Some(ref p) = *guard {
-        return Some(p.clone());
-    }
+fn open_writer() -> Option<LogWriter> {
     let dir = paths::data_dir();
     let _ = fs::create_dir_all(&dir);
     let path = dir.join("otoha.log");
-    // 日志超过 2MB 自动轮转，防止无限增长
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > 2 * 1024 * 1024 {
-            let old = dir.join("otoha.old.log");
-            let _ = fs::remove_file(&old);
-            let _ = fs::rename(&path, &old);
+    rotate_if_needed(&path);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Some(LogWriter { path, file, bytes })
+}
+
+fn rotate_if_needed(path: &PathBuf) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            if let Some(dir) = path.parent() {
+                let old = dir.join("otoha.old.log");
+                let _ = fs::remove_file(&old);
+                let _ = fs::rename(path, &old);
+            }
         }
     }
-    *guard = Some(path.clone());
-    Some(path)
 }
 
 fn write_entry(level: &str, msg: &str) {
-    let ts = format_timestamp();
+    let ts = format_local_timestamp();
     let line = format!("[{ts}] [{level}] {msg}\n");
-    if let Some(path) = resolve_log_path() {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = file.write_all(line.as_bytes());
+    let Ok(mut guard) = LOG_STATE.lock() else {
+        return;
+    };
+    if guard.is_none() {
+        *guard = open_writer();
+    }
+    if let Some(w) = guard.as_mut() {
+        if w.bytes + line.len() as u64 >= MAX_LOG_BYTES {
+            let path = w.path.clone();
+            *guard = None;
+            rotate_if_needed(&path);
+            *guard = open_writer();
+        }
+    }
+    if let Some(w) = guard.as_mut() {
+        if w.file.write_all(line.as_bytes()).is_ok() {
+            w.bytes = w.bytes.saturating_add(line.len() as u64);
         }
     }
 }
 
-fn format_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hours = (secs / 3600) % 24;
-    let minutes = (secs / 60) % 60;
-    let seconds = secs % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
+fn format_local_timestamp() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }

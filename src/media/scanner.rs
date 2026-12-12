@@ -7,10 +7,18 @@ use crate::audio::decoder;
 use crate::core::command_line::strip_verbatim_prefix;
 use crate::models::track::Track;
 
-pub const AUDIO_EXTENSIONS: [&str; 16] = [
-    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "ape", "aiff", "aif", "aifc", "mp4",
-    "m4b", "wv", "mpc",
+/// 与 Symphonia 0.5 实际内置解码器完全对齐的音频扩展名清单。
+pub const AUDIO_EXTENSIONS: [&str; 11] = [
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "aiff", "aif", "aifc", "mp4", "m4b",
 ];
+
+pub fn audio_filter_spec() -> String {
+    AUDIO_EXTENSIONS
+        .iter()
+        .map(|ext| format!("*.{ext}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
 
 pub fn is_audio_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {

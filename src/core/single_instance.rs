@@ -48,24 +48,26 @@ impl SingleInstance {
         let pipe_name = format!("\\\\.\\pipe\\Otoha.SingleInstance.Pipe.{suffix}");
 
         let wide_mutex = to_wide(&mutex_name);
-        let handle = unsafe { CreateMutexW(None, true, PCWSTR(wide_mutex.as_ptr())) };
-        let handle = match handle {
-            Ok(h) => h,
+        let handle_res = unsafe { CreateMutexW(None, true, PCWSTR(wide_mutex.as_ptr())) };
+        // 必须在任何日志/IO 调用之前立刻捕获 GetLastError()，防止被打开日志文件覆写为 ERROR_ALREADY_EXISTS
+        let last_err = unsafe { GetLastError() };
+        let handle = match handle_res {
+            Ok(h) => {
+                if last_err == ERROR_ALREADY_EXISTS {
+                    if !h.is_invalid() && !h.0.is_null() {
+                        unsafe {
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                    return Err(pipe_name);
+                }
+                h
+            }
             Err(e) => {
                 log::warn(&format!("创建单实例互斥体失败，按多实例继续: {e}"));
                 HANDLE::default()
             }
         };
-
-        let last_err = unsafe { GetLastError() };
-        if last_err == ERROR_ALREADY_EXISTS {
-            if !handle.is_invalid() && !handle.0.is_null() {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-            }
-            return Err(pipe_name);
-        }
 
         let running = Arc::new(AtomicBool::new(true));
         let target_hwnd = Arc::new(Mutex::new(None));
@@ -183,23 +185,30 @@ impl SingleInstance {
 
         let wide = to_wide(pipe_name);
         unsafe {
-            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 2000);
-            let h = CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            );
-            let Ok(h) = h else {
-                return false;
-            };
-            let mut written = 0u32;
-            let ok = WriteFile(h, Some(payload.as_bytes()), Some(&mut written), None).is_ok();
-            let _ = CloseHandle(h);
-            ok
+            // 主实例刚抢到互斥体但命名管道尚未创建时短退避重试，避免同时双击多个文件时丢失参数
+            for attempt in 0..10 {
+                let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 250);
+                let h = CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                );
+                if let Ok(h) = h {
+                    let mut written = 0u32;
+                    let ok =
+                        WriteFile(h, Some(payload.as_bytes()), Some(&mut written), None).is_ok();
+                    let _ = CloseHandle(h);
+                    return ok;
+                }
+                if attempt < 9 {
+                    thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+            false
         }
     }
 }

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,17 +22,21 @@ pub struct FilledMetadata {
     pub loudness_rms_db: Option<f32>,
 }
 
+struct QueueState {
+    queue: Vec<String>,
+    queued_set: HashSet<String>,
+    active_workers: usize,
+    generation: u64,
+}
+
 struct Shared {
-    queue: Mutex<Vec<String>>,
-    queued_set: Mutex<HashSet<String>>,
+    state: Mutex<QueueState>,
     completed: Mutex<Vec<FilledMetadata>>,
-    active_workers: AtomicUsize,
-    cancelled: AtomicBool,
     notify_hwnd: Mutex<Option<isize>>,
     last_flush: Mutex<Instant>,
 }
 
-/// 后台并发元数据补全器（限制并发线程数，按节流批次通过 WM_APP_METADATA_BATCH 回传 UI）。
+/// 后台并发元数据补全器：单锁原子管理队列/代次/工作线程数，彻底消除 TOCTOU 卡死与取消后脏结果。
 pub struct MetadataFiller {
     shared: Arc<Shared>,
     max_parallel: usize,
@@ -46,11 +49,13 @@ impl MetadataFiller {
             .unwrap_or(4);
         let max_parallel = cpus.clamp(2, 6);
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Vec::new()),
-            queued_set: Mutex::new(HashSet::new()),
+            state: Mutex::new(QueueState {
+                queue: Vec::new(),
+                queued_set: HashSet::new(),
+                active_workers: 0,
+                generation: 1,
+            }),
             completed: Mutex::new(Vec::new()),
-            active_workers: AtomicUsize::new(0),
-            cancelled: AtomicBool::new(false),
             notify_hwnd: Mutex::new(Some(hwnd.0 as isize)),
             last_flush: Mutex::new(Instant::now()),
         });
@@ -64,29 +69,27 @@ impl MetadataFiller {
         if paths.is_empty() {
             return;
         }
-        self.shared.cancelled.store(false, Ordering::SeqCst);
 
-        let queue_len = {
-            let mut q = self.shared.queue.lock().unwrap();
-            let mut set = self.shared.queued_set.lock().unwrap();
+        let to_start = {
+            let Ok(mut st) = self.shared.state.lock() else {
+                return;
+            };
             for p in paths {
-                if !p.is_empty() && set.insert(p.to_lowercase()) {
-                    q.push(p);
+                if !p.is_empty() && st.queued_set.insert(p.to_lowercase()) {
+                    st.queue.push(p);
                 }
             }
-            q.len()
+            let queue_len = st.queue.len();
+            if queue_len == 0 {
+                return;
+            }
+            let slots = self.max_parallel.saturating_sub(st.active_workers);
+            let spawn_n = slots.min(queue_len);
+            st.active_workers += spawn_n;
+            spawn_n
         };
 
-        if queue_len == 0 {
-            return;
-        }
-
-        let current_active = self.shared.active_workers.load(Ordering::SeqCst);
-        let slots = self.max_parallel.saturating_sub(current_active);
-        let to_start = slots.min(queue_len);
-
         for _ in 0..to_start {
-            self.shared.active_workers.fetch_add(1, Ordering::SeqCst);
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || worker_loop(shared));
         }
@@ -101,12 +104,10 @@ impl MetadataFiller {
     }
 
     pub fn cancel(&self) {
-        self.shared.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(mut q) = self.shared.queue.lock() {
-            q.clear();
-        }
-        if let Ok(mut s) = self.shared.queued_set.lock() {
-            s.clear();
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.generation = st.generation.wrapping_add(1);
+            st.queue.clear();
+            st.queued_set.clear();
         }
         if let Ok(mut c) = self.shared.completed.lock() {
             c.clear();
@@ -122,23 +123,28 @@ impl Drop for MetadataFiller {
 
 fn worker_loop(shared: Arc<Shared>) {
     loop {
-        if shared.cancelled.load(Ordering::SeqCst) {
-            break;
-        }
-
-        let next_path = {
-            let mut q = shared.queue.lock().unwrap();
-            let p = q.pop();
-            if let Some(ref s) = p {
-                if let Ok(mut set) = shared.queued_set.lock() {
-                    set.remove(&s.to_lowercase());
+        let next_job = {
+            let Ok(mut st) = shared.state.lock() else {
+                return;
+            };
+            if let Some(p) = st.queue.pop() {
+                st.queued_set.remove(&p.to_lowercase());
+                Some((p, st.generation))
+            } else {
+                // 在同一把锁下递减活跃计数并判定整批结束，杜绝 TOCTOU 永久卡死
+                st.active_workers = st.active_workers.saturating_sub(1);
+                let finished = st.active_workers == 0 && st.queue.is_empty();
+                drop(st);
+                if finished {
+                    post_ui(&shared, WM_APP_METADATA_BATCH);
+                    post_ui(&shared, WM_APP_METADATA_DONE);
                 }
+                return;
             }
-            p
         };
 
-        let Some(path) = next_path else {
-            break;
+        let Some((path, job_gen)) = next_job else {
+            return;
         };
 
         let p = Path::new(&path);
@@ -162,8 +168,14 @@ fn worker_loop(shared: Arc<Shared>) {
             0
         };
 
-        if shared.cancelled.load(Ordering::SeqCst) {
-            break;
+        // 提交前校验代次：若已被 cancel()，直接丢弃脏结果
+        let still_valid = shared
+            .state
+            .lock()
+            .map(|st| st.generation == job_gen)
+            .unwrap_or(false);
+        if !still_valid {
+            continue;
         }
 
         if let Ok(mut comp) = shared.completed.lock() {
@@ -191,13 +203,6 @@ fn worker_loop(shared: Arc<Shared>) {
         if should_flush {
             post_ui(&shared, WM_APP_METADATA_BATCH);
         }
-    }
-
-    let remaining = shared.active_workers.fetch_sub(1, Ordering::SeqCst) - 1;
-    let queue_empty = shared.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
-    if remaining == 0 && queue_empty && !shared.cancelled.load(Ordering::SeqCst) {
-        post_ui(&shared, WM_APP_METADATA_BATCH);
-        post_ui(&shared, WM_APP_METADATA_DONE);
     }
 }
 

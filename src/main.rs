@@ -55,6 +55,8 @@ fn main() {
         log::error(&format!("主窗口运行失败: {e}"));
     }
 
+    crate::core::config::flush_async_saves();
+
     unsafe {
         CoUninitialize();
     }

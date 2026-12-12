@@ -388,19 +388,30 @@ fn parse_arrow_time_line(line: &str) -> Option<(f64, f64)> {
 fn parse_hms_timestamp(tok: &str) -> Option<f64> {
     let normalized = tok.replace(',', ".");
     let parts: Vec<&str> = normalized.split(':').collect();
-    match parts.as_slice() {
+    let total = match parts.as_slice() {
         [mm, ss] => {
             let m: f64 = mm.parse().ok()?;
             let s: f64 = ss.parse().ok()?;
-            Some((m * 60.0 + s).max(0.0))
+            if !m.is_finite() || !s.is_finite() || m < 0.0 || s < 0.0 {
+                return None;
+            }
+            m * 60.0 + s
         }
         [hh, mm, ss] => {
             let h: f64 = hh.parse().ok()?;
             let m: f64 = mm.parse().ok()?;
             let s: f64 = ss.parse().ok()?;
-            Some((h * 3600.0 + m * 60.0 + s).max(0.0))
+            if !h.is_finite() || !m.is_finite() || !s.is_finite() || h < 0.0 || m < 0.0 || s < 0.0 {
+                return None;
+            }
+            h * 3600.0 + m * 60.0 + s
         }
-        _ => None,
+        _ => return None,
+    };
+    if total.is_finite() && total >= 0.0 {
+        Some(total)
+    } else {
+        None
     }
 }
 
@@ -464,17 +475,22 @@ fn parse_ass(text: &str, fallback_duration: f64, format_name: &str) -> LyricsDoc
             }
             continue;
         }
-        if line.len() >= 9 && line[..9].eq_ignore_ascii_case("dialogue:") {
+        if line.as_bytes().len() >= 9 && line.as_bytes()[..9].eq_ignore_ascii_case(b"dialogue:") {
             let body = line[9..].trim();
-            let fields: Vec<&str> = body.splitn(text_col + 1, ',').collect();
-            if fields.len() <= text_col {
-                continue;
-            }
-            let Some(start) = parse_hms_timestamp(fields[start_col].trim()) else {
+            let max_col = text_col.max(start_col).max(end_col);
+            let fields: Vec<&str> = body.splitn(max_col + 1, ',').collect();
+            let (Some(start_raw), Some(end_raw), Some(text_raw)) = (
+                fields.get(start_col),
+                fields.get(end_col),
+                fields.get(text_col),
+            ) else {
                 continue;
             };
-            let end = parse_hms_timestamp(fields[end_col].trim()).unwrap_or(-1.0);
-            let cleaned = strip_ass_tags(fields[text_col])
+            let Some(start) = parse_hms_timestamp(start_raw.trim()) else {
+                continue;
+            };
+            let end = parse_hms_timestamp(end_raw.trim()).unwrap_or(-1.0);
+            let cleaned = strip_ass_tags(text_raw)
                 .replace("\\N", "\n")
                 .replace("\\n", "\n")
                 .replace("\\h", " ");

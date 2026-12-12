@@ -250,10 +250,14 @@ pub fn delete_to_recycle_bin(path: &str) -> i32 {
 }
 
 pub fn reveal_in_explorer(path: &str) {
+    use std::os::windows::process::CommandExt;
+
     if path.trim().is_empty() {
         return;
     }
+    // 使用 raw_arg 避免 Rust Command::arg 对内部双引号二次转义导致 explorer /select 失效
+    let safe = path.replace('"', "");
     let _ = Command::new("explorer.exe")
-        .arg(format!("/select,\"{path}\""))
+        .raw_arg(format!("/select,\"{safe}\""))
         .spawn();
 }

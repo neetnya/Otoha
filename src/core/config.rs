@@ -1,15 +1,87 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 
 use crate::core::{log, paths};
 use crate::models::group::Group;
 use crate::models::sorter;
+use crate::native::win32::to_wide;
 
 static IO_GATE: Mutex<()> = Mutex::new(());
+
+struct AsyncSaveQueue {
+    pending: Option<(Config, PathBuf)>,
+    writing: bool,
+}
+
+struct AsyncSaver {
+    state: Mutex<AsyncSaveQueue>,
+    cv: Condvar,
+}
+
+static ASYNC_SAVER: OnceLock<AsyncSaver> = OnceLock::new();
+
+fn async_saver() -> &'static AsyncSaver {
+    ASYNC_SAVER.get_or_init(|| {
+        let saver = AsyncSaver {
+            state: Mutex::new(AsyncSaveQueue {
+                pending: None,
+                writing: false,
+            }),
+            cv: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("otoha-config-io".to_string())
+            .spawn(|| loop {
+                let saver = async_saver();
+                let job = {
+                    let Ok(mut st) = saver.state.lock() else {
+                        break;
+                    };
+                    while st.pending.is_none() {
+                        st = match saver.cv.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    st.writing = true;
+                    st.pending.take()
+                };
+                if let Some((cfg, path)) = job {
+                    cfg.write_disk_atomic(&path);
+                }
+                if let Ok(mut st) = saver.state.lock() {
+                    st.writing = false;
+                    if st.pending.is_none() {
+                        saver.cv.notify_all();
+                    }
+                }
+            });
+        saver
+    })
+}
+
+/// 等待所有排队中的异步配置写盘完成（供退出或系统关机前调用）。
+pub fn flush_async_saves() {
+    if let Some(saver) = ASYNC_SAVER.get() {
+        if let Ok(mut st) = saver.state.lock() {
+            while st.pending.is_some() || st.writing {
+                st = match saver.cv.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+            }
+        }
+    }
+}
 
 /// 反序列化可选坐标：兼容旧 WPF 版写出的 `"NaN"` / `"Infinity"` 字符串与 JSON `null`。
 fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
@@ -307,16 +379,33 @@ impl Config {
         self.save_to(&paths::config_file());
     }
 
-    /// 后台异步保存配置（不阻塞 UI 线程）。
+    /// 后台单线程合并异步保存（永远只落盘最新快照，彻底杜绝多线程乱序覆盖旧数据）。
     pub fn save_async(&self) {
-        let snapshot = self.clone();
-        let path = paths::config_file();
-        std::thread::spawn(move || {
-            snapshot.save_to(&path);
-        });
+        let saver = async_saver();
+        if let Ok(mut st) = saver.state.lock() {
+            st.pending = Some((self.clone(), paths::config_file()));
+            saver.cv.notify_one();
+        }
     }
 
     pub fn save_to(&self, path: &Path) {
+        // 同步保存前丢弃尚未落盘的更旧异步快照，确保最新状态不被旧后台任务覆盖
+        if let Some(saver) = ASYNC_SAVER.get() {
+            if let Ok(mut st) = saver.state.lock() {
+                if st
+                    .pending
+                    .as_ref()
+                    .map(|(_, p)| p == path)
+                    .unwrap_or(false)
+                {
+                    st.pending = None;
+                }
+            }
+        }
+        self.write_disk_atomic(path);
+    }
+
+    fn write_disk_atomic(&self, path: &Path) {
         let _lock = IO_GATE.lock();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -333,18 +422,36 @@ impl Config {
         let tmp = path.with_extension("json.tmp");
         let bak = backup_path(path);
 
-        if let Err(e) = fs::write(&tmp, json.as_bytes()) {
-            log::error(&format!("写入临时配置失败: {e}"));
-            return;
+        match File::create(&tmp) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(json.as_bytes()).and_then(|_| f.sync_data()) {
+                    log::error(&format!("写入临时配置失败: {e}"));
+                    let _ = fs::remove_file(&tmp);
+                    return;
+                }
+            }
+            Err(e) => {
+                log::error(&format!("创建临时配置文件失败: {e}"));
+                return;
+            }
         }
 
         if path.exists() {
             let _ = fs::copy(path, &bak);
         }
 
-        // Windows 下 rename 不能覆盖已存在目标，先替换
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
+        // 使用 Win32 MoveFileExW 原子覆盖目标文件，避免先删后重命名在断电/退出时丢失主配置
+        let src_w = to_wide(&tmp.to_string_lossy());
+        let dst_w = to_wide(&path.to_string_lossy());
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .is_ok()
+        };
+        if !moved {
             if let Err(e) = fs::rename(&tmp, path) {
                 log::error(&format!("替换配置文件失败: {e}"));
                 let _ = fs::remove_file(&tmp);
