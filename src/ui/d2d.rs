@@ -68,6 +68,7 @@ pub struct D2DRenderer {
     brush: Option<ID2D1SolidColorBrush>,
     text_formats: HashMap<TextFormatKey, IDWriteTextFormat>,
     path_cache: HashMap<&'static str, (ID2D1PathGeometry, D2D_RECT_F)>,
+    utf16_scratch: Vec<u16>,
 }
 
 impl D2DRenderer {
@@ -101,6 +102,7 @@ impl D2DRenderer {
                 brush: None,
                 text_formats: HashMap::new(),
                 path_cache: HashMap::new(),
+                utf16_scratch: Vec::with_capacity(256),
             })
         }
     }
@@ -299,11 +301,13 @@ impl D2DRenderer {
             return;
         }
         let fmt = self.get_text_format(font_size, weight, align, wrap, ellipsis, v_center);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if let (Some(rt), Some(brush)) = (&self.target, self.set_brush_color(color)) {
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+        let brush = self.set_brush_color(color);
+        if let (Some(rt), Some(brush)) = (&self.target, brush) {
             unsafe {
                 rt.DrawText(
-                    &wide,
+                    &self.utf16_scratch,
                     &fmt,
                     &rect.to_d2d(),
                     brush,
@@ -326,12 +330,15 @@ impl D2DRenderer {
             return (0.0, font_size * 1.4);
         }
         let fmt = self.get_text_format(font_size, weight, TextAlign::Left, wrap, false, false);
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
         unsafe {
-            let Ok(layout): Result<IDWriteTextLayout, _> = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, &fmt, max_width.max(1.0), 10_000.0)
-            else {
+            let Ok(layout): Result<IDWriteTextLayout, _> = self.dwrite_factory.CreateTextLayout(
+                &self.utf16_scratch,
+                &fmt,
+                max_width.max(1.0),
+                10_000.0,
+            ) else {
                 return (0.0, font_size * 1.4);
             };
             let mut metrics = Default::default();

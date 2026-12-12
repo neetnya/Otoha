@@ -45,7 +45,6 @@ pub const COLOR_WHITE: D2D1_COLOR_F = rgb(0xFF, 0xFF, 0xFF);
 pub const COLOR_BLACK: D2D1_COLOR_F = rgb(0x00, 0x00, 0x00);
 
 // Win32 GDI 控件/菜单用 COLORREF
-pub const GDI_PANEL: COLORREF = colorref(0x19, 0x1A, 0x1D);
 pub const GDI_PANEL_ALT: COLORREF = colorref(0x1F, 0x21, 0x24);
 pub const GDI_RAISED: COLORREF = colorref(0x26, 0x28, 0x2C);
 pub const GDI_HOVER: COLORREF = colorref(0x2E, 0x31, 0x35);

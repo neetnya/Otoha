@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::core::{IUnknown, PCWSTR};
@@ -7,10 +9,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWritePixelSnapping_Impl,
@@ -23,7 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC,
+    HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -72,21 +74,20 @@ pub const DL_NOTIFY_CHANGED: usize = 1;
 pub const DL_NOTIFY_HIDDEN: usize = 2;
 pub const DL_NOTIFY_SHOW_MENU: usize = 3;
 
-/// 自定义 DirectWrite 文本渲染器：提取字形矢量轮廓，先用圆角黑色描边，再覆盖白色填充。
-/// 与原 WPF 版 OutlinedTextBlock 的视觉效果完全一致。
+/// 自定义 DirectWrite 文本轮廓采集器：只在歌词文本或字号变化时提取一次字形矢量路径，
+/// 60fps 跑马灯滚动期间直接复用缓存的 `ID2D1PathGeometry`，消除每帧重新提取轮廓的开销。
 #[windows::core::implement(IDWriteTextRenderer)]
-struct OutlineTextRenderer {
+struct OutlineCollectorRenderer {
     factory: ID2D1Factory,
-    rt: ID2D1DCRenderTarget,
-    stroke_style: ID2D1StrokeStyle,
-    outline_brush: ID2D1SolidColorBrush,
-    fill_brush: ID2D1SolidColorBrush,
-    outline_width: f32,
+    outlines: Rc<RefCell<Vec<(f32, f32, ID2D1PathGeometry)>>>,
 }
 
-impl IDWritePixelSnapping_Impl for OutlineTextRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _client_drawing_context: *const core::ffi::c_void) -> windows::core::Result<BOOL> {
-        Ok(BOOL(0))
+impl IDWritePixelSnapping_Impl for OutlineCollectorRenderer_Impl {
+    fn IsPixelSnappingDisabled(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+    ) -> windows::core::Result<BOOL> {
+        Ok(BOOL(1))
     }
 
     fn GetCurrentTransform(
@@ -95,31 +96,27 @@ impl IDWritePixelSnapping_Impl for OutlineTextRenderer_Impl {
         transform: *mut DWRITE_MATRIX,
     ) -> windows::core::Result<()> {
         unsafe {
-            let mut m = Matrix3x2::identity();
-            self.rt.GetTransform(&mut m);
             *transform = DWRITE_MATRIX {
-                m11: m.M11,
-                m12: m.M12,
-                m21: m.M21,
-                m22: m.M22,
-                dx: m.M31,
-                dy: m.M32,
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: 0.0,
+                dy: 0.0,
             };
         }
         Ok(())
     }
 
-    fn GetPixelsPerDip(&self, _client_drawing_context: *const core::ffi::c_void) -> windows::core::Result<f32> {
-        let mut dpi_x = 96.0;
-        let mut dpi_y = 96.0;
-        unsafe {
-            self.rt.GetDpi(&mut dpi_x, &mut dpi_y);
-        }
-        Ok((dpi_x / 96.0).max(1.0))
+    fn GetPixelsPerDip(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+    ) -> windows::core::Result<f32> {
+        Ok(1.0)
     }
 }
 
-impl IDWriteTextRenderer_Impl for OutlineTextRenderer_Impl {
+impl IDWriteTextRenderer_Impl for OutlineCollectorRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         _client_drawing_context: *const core::ffi::c_void,
@@ -153,29 +150,9 @@ impl IDWriteTextRenderer_Impl for OutlineTextRenderer_Impl {
             )?;
             sink.Close()?;
 
-            let mut prev_transform = Matrix3x2::identity();
-            self.rt.GetTransform(&mut prev_transform);
-
-            let combined = Matrix3x2 {
-                M11: prev_transform.M11,
-                M12: prev_transform.M12,
-                M21: prev_transform.M21,
-                M22: prev_transform.M22,
-                M31: prev_transform.M31 + baseline_origin_x,
-                M32: prev_transform.M32 + baseline_origin_y,
-            };
-            self.rt.SetTransform(&combined);
-
-            // 先黑色圆角描边（2*outline_width 居中描边，内半侧被字形填充覆盖，外半侧呈现均匀 2px 黑边）
-            self.rt.DrawGeometry(
-                &path,
-                &self.outline_brush,
-                self.outline_width * 2.0,
-                &self.stroke_style,
-            );
-            self.rt.FillGeometry(&path, &self.fill_brush, None);
-
-            self.rt.SetTransform(&prev_transform);
+            self.outlines
+                .borrow_mut()
+                .push((baseline_origin_x, baseline_origin_y, path));
         }
         Ok(())
     }
@@ -267,6 +244,17 @@ pub struct DesktopLyricsWindow {
     drag_start_height: f64,
     drag_start_bottom: f64,
     hover_resize_cursor: bool,
+
+    // 复用的 GDI DIB 表面、D2D 画刷与字形矢量轮廓缓存（避免 60fps 跑马灯每帧重复分配）
+    outline_brush: ID2D1SolidColorBrush,
+    fill_brush: ID2D1SolidColorBrush,
+    cached_dc: HDC,
+    cached_bmp: HBITMAP,
+    cached_old_bmp: HGDIOBJ,
+    cached_px_w: i32,
+    cached_px_h: i32,
+    cached_outlines_key: (String, u32),
+    cached_outlines: Vec<(f32, f32, ID2D1PathGeometry)>,
 }
 
 impl DesktopLyricsWindow {
@@ -304,6 +292,12 @@ impl DesktopLyricsWindow {
             let stroke_style = d2d_factory
                 .CreateStrokeStyle(&stroke_props, None)
                 .map_err(|e| format!("CreateStrokeStyle 失败: {e}"))?;
+            let outline_brush = dc_rt
+                .CreateSolidColorBrush(&COLOR_BLACK, None)
+                .map_err(|e| format!("CreateSolidColorBrush(black) 失败: {e}"))?;
+            let fill_brush = dc_rt
+                .CreateSolidColorBrush(&COLOR_WHITE, None)
+                .map_err(|e| format!("CreateSolidColorBrush(white) 失败: {e}"))?;
 
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let cls_name = to_wide("OtohaDesktopLyricsWnd");
@@ -369,6 +363,15 @@ impl DesktopLyricsWindow {
                 drag_start_height: 92.0,
                 drag_start_bottom: 152.0,
                 hover_resize_cursor: false,
+                outline_brush,
+                fill_brush,
+                cached_dc: HDC::default(),
+                cached_bmp: HBITMAP::default(),
+                cached_old_bmp: HGDIOBJ::default(),
+                cached_px_w: 0,
+                cached_px_h: 0,
+                cached_outlines_key: (String::new(), 0),
+                cached_outlines: Vec::new(),
             });
 
             SetWindowLongPtrW(
@@ -724,21 +727,39 @@ impl DesktopLyricsWindow {
         self.render_layered();
     }
 
-    /// 将当前桌面歌词帧绘制到 32-bit 预乘 BGRA DIBSection 并通过 UpdateLayeredWindow 提交。
-    fn render_layered(&self) {
-        if !self.visible || self.hwnd.0.is_null() {
-            return;
+    fn release_cached_surface(&mut self) {
+        unsafe {
+            if !self.cached_dc.is_invalid() && !self.cached_dc.0.is_null() {
+                if !self.cached_old_bmp.is_invalid() && !self.cached_old_bmp.0.is_null() {
+                    SelectObject(self.cached_dc, self.cached_old_bmp);
+                    self.cached_old_bmp = HGDIOBJ::default();
+                }
+                if !self.cached_bmp.is_invalid() && !self.cached_bmp.0.is_null() {
+                    let _ = DeleteObject(self.cached_bmp);
+                    self.cached_bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.cached_dc);
+                self.cached_dc = HDC::default();
+            }
         }
-        let scale = dpi_scale_for_hwnd(self.hwnd).max(1.0);
-        let px_w = ((self.width as f32) * scale).round().max(1.0) as i32;
-        let px_h = ((self.height as f32) * scale).round().max(1.0) as i32;
+        self.cached_px_w = 0;
+        self.cached_px_h = 0;
+    }
 
+    fn ensure_surface(&mut self, px_w: i32, px_h: i32) -> bool {
+        if !self.cached_dc.0.is_null()
+            && !self.cached_bmp.0.is_null()
+            && self.cached_px_w == px_w
+            && self.cached_px_h == px_h
+        {
+            return true;
+        }
+        self.release_cached_surface();
         unsafe {
             let mem_dc = CreateCompatibleDC(HDC::default());
             if mem_dc.is_invalid() {
-                return;
+                return false;
             }
-
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -751,23 +772,94 @@ impl DesktopLyricsWindow {
                 },
                 ..Default::default()
             };
-
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let Ok(hbmp): Result<HBITMAP, _> =
                 CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
             else {
                 let _ = DeleteDC(mem_dc);
-                return;
+                return false;
             };
             let old_bmp = SelectObject(mem_dc, hbmp);
+            self.cached_dc = mem_dc;
+            self.cached_bmp = hbmp;
+            self.cached_old_bmp = old_bmp;
+            self.cached_px_w = px_w;
+            self.cached_px_h = px_h;
+            true
+        }
+    }
 
+    fn ensure_outlines(&mut self) {
+        let font_size = self.current_font_size();
+        let size_key = (font_size * 10.0).round() as u32;
+        if self.cached_outlines_key.0 == self.current_text
+            && self.cached_outlines_key.1 == size_key
+        {
+            return;
+        }
+        self.cached_outlines.clear();
+        self.cached_outlines_key = (self.current_text.clone(), size_key);
+        if self.current_text.is_empty() {
+            return;
+        }
+        unsafe {
+            let family = to_wide(FONT_FAMILY_LYRICS);
+            let locale = to_wide("zh-CN");
+            let wide: Vec<u16> = self.current_text.encode_utf16().collect();
+            let Ok(fmt) = self.dwrite_factory.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                PCWSTR(locale.as_ptr()),
+            ) else {
+                return;
+            };
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, &fmt, 100_000.0, 10_000.0)
+            else {
+                return;
+            };
+            let collected = Rc::new(RefCell::new(Vec::new()));
+            let renderer: IDWriteTextRenderer = OutlineCollectorRenderer {
+                factory: self.d2d_factory.clone(),
+                outlines: Rc::clone(&collected),
+            }
+            .into();
+            let _ = layout.Draw(None, &renderer, 0.0, 0.0);
+            drop(renderer);
+            self.cached_outlines = std::mem::take(&mut *collected.borrow_mut());
+        }
+    }
+
+    /// 将当前桌面歌词帧绘制到复用的 32-bit 预乘 BGRA DIBSection 并通过 UpdateLayeredWindow 提交。
+    fn render_layered(&mut self) {
+        if !self.visible || self.hwnd.0.is_null() {
+            return;
+        }
+        let scale = dpi_scale_for_hwnd(self.hwnd).max(1.0);
+        let px_w = ((self.width as f32) * scale).round().max(1.0) as i32;
+        let px_h = ((self.height as f32) * scale).round().max(1.0) as i32;
+
+        if !self.ensure_surface(px_w, px_h) {
+            return;
+        }
+        if !self.current_text.is_empty() {
+            self.ensure_outlines();
+        }
+
+        unsafe {
             let sub_rect = RECT {
                 left: 0,
                 top: 0,
                 right: px_w,
                 bottom: px_h,
             };
-            if self.dc_rt.BindDC(mem_dc, &sub_rect).is_ok() {
+            if self.dc_rt.BindDC(self.cached_dc, &sub_rect).is_ok() {
                 self.dc_rt.SetDpi(96.0 * scale, 96.0 * scale);
                 self.dc_rt.BeginDraw();
                 self.dc_rt
@@ -783,8 +875,33 @@ impl DesktopLyricsWindow {
                 };
                 self.dc_rt.Clear(Some(&bg));
 
-                if !self.current_text.is_empty() {
-                    self.draw_outlined_text();
+                if !self.current_text.is_empty() && !self.cached_outlines.is_empty() {
+                    let origin_x = if self.needs_marquee {
+                        12.0 - self.marquee_offset as f32
+                    } else {
+                        ((self.width - self.text_width) * 0.5).max(12.0) as f32
+                    };
+                    let origin_y = ((self.height - self.text_height) * 0.5).max(0.0) as f32;
+                    for (gx, gy, geo) in &self.cached_outlines {
+                        let m = Matrix3x2 {
+                            M11: 1.0,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: 1.0,
+                            M31: origin_x + *gx,
+                            M32: origin_y + *gy,
+                        };
+                        self.dc_rt.SetTransform(&m);
+                        self.dc_rt.DrawGeometry(
+                            geo,
+                            &self.outline_brush,
+                            4.0,
+                            &self.stroke_style,
+                        );
+                        self.dc_rt.FillGeometry(geo, &self.fill_brush, None);
+                    }
+                    self.dc_rt
+                        .SetTransform(&crate::ui::d2d::identity_matrix());
                 }
 
                 let _ = self.dc_rt.EndDraw(None, None);
@@ -810,70 +927,13 @@ impl DesktopLyricsWindow {
                 HDC::default(),
                 Some(&dst_pt),
                 Some(&size),
-                mem_dc,
+                self.cached_dc,
                 Some(&src_pt),
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             );
-
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
         }
-    }
-
-    unsafe fn draw_outlined_text(&self) {
-        let font_size = self.current_font_size();
-        let family = to_wide(FONT_FAMILY_LYRICS);
-        let locale = to_wide("zh-CN");
-        let wide: Vec<u16> = self.current_text.encode_utf16().collect();
-
-        let Ok(fmt) = self.dwrite_factory.CreateTextFormat(
-            PCWSTR(family.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_size,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            return;
-        };
-        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-        let Ok(layout) = self
-            .dwrite_factory
-            .CreateTextLayout(&wide, &fmt, 100_000.0, 10_000.0)
-        else {
-            return;
-        };
-
-        let Ok(outline_brush) = self.dc_rt.CreateSolidColorBrush(&COLOR_BLACK, None) else {
-            return;
-        };
-        let Ok(fill_brush) = self.dc_rt.CreateSolidColorBrush(&COLOR_WHITE, None) else {
-            return;
-        };
-
-        let origin_x = if self.needs_marquee {
-            12.0 - self.marquee_offset as f32
-        } else {
-            ((self.width - self.text_width) * 0.5).max(12.0) as f32
-        };
-        let origin_y = ((self.height - self.text_height) * 0.5).max(0.0) as f32;
-
-        let renderer: IDWriteTextRenderer = OutlineTextRenderer {
-            factory: self.d2d_factory.clone(),
-            rt: self.dc_rt.clone(),
-            stroke_style: self.stroke_style.clone(),
-            outline_brush,
-            fill_brush,
-            outline_width: 2.0,
-        }
-        .into();
-
-        let _ = layout.Draw(None, &renderer, origin_x, origin_y);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1102,6 +1162,7 @@ impl DesktopLyricsWindow {
 
 impl Drop for DesktopLyricsWindow {
     fn drop(&mut self) {
+        self.release_cached_surface();
         unsafe {
             if !self.hwnd.0.is_null() {
                 let _ = KillTimer(self.hwnd, TIMER_MARQUEE);

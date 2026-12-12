@@ -111,57 +111,79 @@ fn compare_duration(a: &Track, b: &Track, ascending: bool) -> Ordering {
     }
 }
 
-/// 自然排序：连续数字段按数值比较（如 "Track 2" < "Track 10"），其余忽略大小写比较。
+/// 零分配自然排序：连续数字段按数值比较（如 "Track 2" < "Track 10"），其余忽略大小写比较。
 pub fn compare_natural(a: &str, b: &str) -> Ordering {
-    let ba: Vec<char> = a.chars().collect();
-    let bb: Vec<char> = b.chars().collect();
-    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
 
-    while ia < ba.len() && ib < bb.len() {
-        if ba[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
-            let start_a = ia;
-            while ia < ba.len() && ba[ia].is_ascii_digit() {
-                ia += 1;
-            }
-            let start_b = ib;
-            while ib < bb.len() && bb[ib].is_ascii_digit() {
-                ib += 1;
-            }
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                // 跳过前导 0 并记录总位数，零分配流式比较数值段
+                let mut lead_a = 0usize;
+                while matches!(ia.peek(), Some('0')) {
+                    ia.next();
+                    lead_a += 1;
+                }
+                let mut lead_b = 0usize;
+                while matches!(ib.peek(), Some('0')) {
+                    ib.next();
+                    lead_b += 1;
+                }
 
-            let mut nz_a = start_a;
-            while nz_a < ia && ba[nz_a] == '0' {
-                nz_a += 1;
-            }
-            let mut nz_b = start_b;
-            while nz_b < ib && bb[nz_b] == '0' {
-                nz_b += 1;
-            }
+                let mut sig_a = 0usize;
+                let mut sig_b = 0usize;
+                let mut first_diff = Ordering::Equal;
 
-            let sig_a = ia - nz_a;
-            let sig_b = ib - nz_b;
-            if sig_a != sig_b {
-                return sig_a.cmp(&sig_b);
-            }
-            for k in 0..sig_a {
-                if ba[nz_a + k] != bb[nz_b + k] {
-                    return ba[nz_a + k].cmp(&bb[nz_b + k]);
+                loop {
+                    let da = ia.peek().copied().filter(|c| c.is_ascii_digit());
+                    let db = ib.peek().copied().filter(|c| c.is_ascii_digit());
+                    match (da, db) {
+                        (Some(xa), Some(xb)) => {
+                            ia.next();
+                            ib.next();
+                            sig_a += 1;
+                            sig_b += 1;
+                            if first_diff == Ordering::Equal && xa != xb {
+                                first_diff = xa.cmp(&xb);
+                            }
+                        }
+                        (Some(_), None) => {
+                            ia.next();
+                            sig_a += 1;
+                        }
+                        (None, Some(_)) => {
+                            ib.next();
+                            sig_b += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+
+                if sig_a != sig_b {
+                    return sig_a.cmp(&sig_b);
+                }
+                if first_diff != Ordering::Equal {
+                    return first_diff;
+                }
+                let raw_a = lead_a + sig_a;
+                let raw_b = lead_b + sig_b;
+                if raw_a != raw_b {
+                    return raw_a.cmp(&raw_b);
                 }
             }
-            let raw_a = ia - start_a;
-            let raw_b = ib - start_b;
-            if raw_a != raw_b {
-                return raw_a.cmp(&raw_b);
+            (Some(ca), Some(cb)) => {
+                ia.next();
+                ib.next();
+                let la = ca.to_lowercase().next().unwrap_or(ca);
+                let lb = cb.to_lowercase().next().unwrap_or(cb);
+                if la != lb {
+                    return la.cmp(&lb);
+                }
             }
-        } else {
-            let ca = ba[ia].to_lowercase().next().unwrap_or(ba[ia]);
-            let cb = bb[ib].to_lowercase().next().unwrap_or(bb[ib]);
-            if ca != cb {
-                return ca.cmp(&cb);
-            }
-            ia += 1;
-            ib += 1;
         }
     }
-
-    ba.len().cmp(&bb.len())
 }

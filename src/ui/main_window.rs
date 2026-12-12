@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -748,10 +748,6 @@ impl MainWindow {
         self.deferred_actions.push_back(action);
     }
 
-    fn new_group(&mut self) {
-        self.defer(DeferredAction::NewGroup);
-    }
-
     fn apply_new_group(&mut self, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -763,10 +759,6 @@ impl MainWindow {
         self.config.current_group_id = Some(id);
         self.apply_current_group(false);
         self.save_config();
-    }
-
-    fn rename_group(&mut self) {
-        self.defer(DeferredAction::RenameGroup);
     }
 
     fn apply_rename_group(&mut self, name: &str) {
@@ -782,10 +774,6 @@ impl MainWindow {
         }
         self.save_config();
         self.invalidate();
-    }
-
-    fn delete_group(&mut self) {
-        self.defer(DeferredAction::DeleteGroup);
     }
 
     fn apply_delete_group_by_id(&mut self, group_id: &str) {
@@ -860,16 +848,6 @@ impl MainWindow {
             .flash_status(format!("已从列表移除 {} 首", paths.len()));
         self.relayout();
         self.invalidate();
-    }
-
-    fn clean_invalid_files(&mut self) {
-        self.defer(DeferredAction::CleanInvalidFiles);
-    }
-
-    fn delete_track_files(&mut self, paths: &[String]) {
-        if !paths.is_empty() {
-            self.defer(DeferredAction::DeleteTrackFiles(paths.to_vec()));
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1149,44 +1127,46 @@ impl MainWindow {
         if batch.is_empty() {
             return;
         }
-        // 增量就地更新时长、歌词状态与曲目只读 RMS 响度
+        // 使用 HashMap 将 O(B × N) 三重扫描降为 O(B + N)，大曲库后台补全不掉帧
+        let mut by_path: HashMap<String, (f64, i32, Option<f32>)> =
+            HashMap::with_capacity(batch.len());
+        let mut list_updates: HashMap<String, (f64, i32)> = HashMap::with_capacity(batch.len());
         for item in &batch {
-            for g in &mut self.config.groups {
-                for t in &mut g.tracks {
-                    if t.path.eq_ignore_ascii_case(&item.path) {
-                        t.duration = item.duration;
-                        t.has_lyrics = item.has_lyrics;
-                        if item.loudness_rms_db.is_some() {
-                            t.loudness_rms_db = item.loudness_rms_db;
-                        }
-                        t.loudness_analyzed = true;
-                        t.metadata_loaded = true;
-                    }
-                }
-            }
-            for t in &mut self.view {
-                if t.path.eq_ignore_ascii_case(&item.path) {
-                    t.duration = item.duration;
-                    t.has_lyrics = item.has_lyrics;
-                    if item.loudness_rms_db.is_some() {
-                        t.loudness_rms_db = item.loudness_rms_db;
+            let key = item.path.to_lowercase();
+            by_path.insert(key.clone(), (item.duration, item.has_lyrics, item.loudness_rms_db));
+            list_updates.insert(key, (item.duration, item.has_lyrics));
+        }
+
+        for g in &mut self.config.groups {
+            for t in &mut g.tracks {
+                if let Some(&(duration, has_lyrics, rms_db)) = by_path.get(&t.path.to_lowercase()) {
+                    t.duration = duration;
+                    t.has_lyrics = has_lyrics;
+                    if rms_db.is_some() {
+                        t.loudness_rms_db = rms_db;
                     }
                     t.loudness_analyzed = true;
                     t.metadata_loaded = true;
                 }
             }
-            if item.loudness_rms_db.is_some()
-                && self
-                    .active_track_path
-                    .as_deref()
-                    .map(|p| p.eq_ignore_ascii_case(&item.path))
-                    .unwrap_or(false)
-            {
-                self.player.set_track_rms_db(item.loudness_rms_db);
-            }
-            self.list_pane
-                .update_track_metadata(&item.path, item.duration, item.has_lyrics);
         }
+        for t in &mut self.view {
+            if let Some(&(duration, has_lyrics, rms_db)) = by_path.get(&t.path.to_lowercase()) {
+                t.duration = duration;
+                t.has_lyrics = has_lyrics;
+                if rms_db.is_some() {
+                    t.loudness_rms_db = rms_db;
+                }
+                t.loudness_analyzed = true;
+                t.metadata_loaded = true;
+            }
+        }
+        if let Some(ref active) = self.active_track_path {
+            if let Some(&(_, _, Some(rms))) = by_path.get(&active.to_lowercase()) {
+                self.player.set_track_rms_db(Some(rms));
+            }
+        }
+        self.list_pane.update_track_metadata_batch(&list_updates);
         self.invalidate();
     }
 
@@ -1759,7 +1739,9 @@ impl MainWindow {
 
         self.bottom_bar.set_timeline(pos, dur, true);
         self.bottom_bar.set_playing(true);
-        if self.lyrics_pane.update_position(pos) {
+        let mut need_timer_sync = self.lyrics_pane.check_scroll_resume();
+        need_timer_sync |= self.lyrics_pane.update_position(pos);
+        if need_timer_sync {
             self.sync_timers();
         }
         if let Some(ref mut dl) = self.desktop_lyrics {

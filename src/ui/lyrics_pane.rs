@@ -22,8 +22,11 @@ pub struct LyricsPane {
     hovered_index: Option<usize>,
 
     lines_layout: Vec<MeasuredLine>,
+    /// 缓存所有行的普通态行高，切行高亮时只测量新当前行 1 次，避免全量重测整首词
+    normal_heights: Vec<f32>,
     content_height: f32,
-    layout_dirty: bool,
+    full_layout_dirty: bool,
+    highlight_layout_dirty: bool,
     last_layout_width: f32,
 
     scroll_offset: f32,
@@ -42,8 +45,10 @@ impl LyricsPane {
             current_index: None,
             hovered_index: None,
             lines_layout: Vec::new(),
+            normal_heights: Vec::new(),
             content_height: 0.0,
-            layout_dirty: true,
+            full_layout_dirty: true,
+            highlight_layout_dirty: true,
             last_layout_width: 0.0,
             scroll_offset: 0.0,
             anim_from: 0.0,
@@ -54,8 +59,11 @@ impl LyricsPane {
     }
 
     pub fn set_bounds(&mut self, bounds: RectF) {
-        if (self.bounds.w - bounds.w).abs() > 0.5 || (self.bounds.h - bounds.h).abs() > 0.5 {
-            self.layout_dirty = true;
+        if (self.bounds.w - bounds.w).abs() > 0.5 {
+            self.full_layout_dirty = true;
+            self.highlight_layout_dirty = true;
+        } else if (self.bounds.h - bounds.h).abs() > 0.5 {
+            self.highlight_layout_dirty = true;
         }
         self.bounds = bounds;
     }
@@ -67,14 +75,15 @@ impl LyricsPane {
         self.scroll_offset = 0.0;
         self.anim_start = None;
         self.user_scrolling_until = None;
-        self.layout_dirty = true;
+        self.full_layout_dirty = true;
+        self.highlight_layout_dirty = true;
     }
 
     #[allow(dead_code)]
     pub fn clear_highlight(&mut self) {
         if self.current_index.is_some() {
             self.current_index = None;
-            self.layout_dirty = true;
+            self.highlight_layout_dirty = true;
         }
     }
 
@@ -90,24 +99,27 @@ impl LyricsPane {
             return false;
         }
         self.current_index = next;
-        self.layout_dirty = true;
+        self.highlight_layout_dirty = true;
         true
     }
 
-    /// 动画步进（60fps 期间调用），返回是否需要重绘。
-    pub fn tick_animation(&mut self) -> bool {
-        let mut dirty = false;
-
-        // 检查用户手动滚动 3 秒恢复自动居中
+    /// 由 120ms 播放定时器检查手动滚动 3 秒冷却是否到期，避免在等待期间 60fps 空转。
+    pub fn check_scroll_resume(&mut self) -> bool {
         if let Some(until) = self.user_scrolling_until {
             if Instant::now() >= until {
                 self.user_scrolling_until = None;
                 if let Some(idx) = self.current_index {
                     self.start_center_animation(idx);
-                    dirty = true;
+                    return true;
                 }
             }
         }
+        false
+    }
+
+    /// 动画步进（仅在 260ms 缓动滚动期间以 60fps 调用），返回是否需要重绘。
+    pub fn tick_animation(&mut self) -> bool {
+        let mut dirty = self.check_scroll_resume();
 
         if let Some(start) = self.anim_start {
             let t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
@@ -125,25 +137,52 @@ impl LyricsPane {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.anim_start.is_some() || self.user_scrolling_until.is_some()
+        self.anim_start.is_some()
     }
 
     fn ensure_layout(&mut self, d2d: &mut D2DRenderer) {
-        if !self.layout_dirty && (self.last_layout_width - self.bounds.w).abs() < 0.5 {
+        let width_changed = (self.last_layout_width - self.bounds.w).abs() >= 0.5;
+        if !self.full_layout_dirty && !self.highlight_layout_dirty && !width_changed {
             return;
         }
-        self.layout_dirty = false;
-        self.last_layout_width = self.bounds.w;
-        self.lines_layout.clear();
 
         let Some(ref doc) = self.doc else {
+            self.full_layout_dirty = false;
+            self.highlight_layout_dirty = false;
+            self.normal_heights.clear();
+            self.lines_layout.clear();
             self.content_height = 0.0;
             return;
         };
         if doc.is_empty() {
+            self.full_layout_dirty = false;
+            self.highlight_layout_dirty = false;
+            self.normal_heights.clear();
+            self.lines_layout.clear();
             self.content_height = 0.0;
             return;
         }
+
+        let text_w = (self.bounds.w - H_PADDING * 2.0).max(40.0);
+
+        if self.full_layout_dirty || width_changed || self.normal_heights.len() != doc.lines.len() {
+            self.last_layout_width = self.bounds.w;
+            self.normal_heights.clear();
+            self.normal_heights.reserve(doc.lines.len());
+            for line in &doc.lines {
+                let (_, h) = d2d.measure_text(&line.text, 15.0, TextWeight::Normal, text_w, true);
+                self.normal_heights.push(h.max(24.0));
+            }
+            self.full_layout_dirty = false;
+        }
+        self.highlight_layout_dirty = false;
+
+        let cur_h = self.current_index.and_then(|idx| {
+            doc.lines.get(idx).map(|line| {
+                let (_, h) = d2d.measure_text(&line.text, 19.0, TextWeight::SemiBold, text_w, true);
+                h.max(28.0)
+            })
+        });
 
         let top_pad = if doc.is_synced {
             (self.bounds.h * 0.5 - 20.0).max(24.0)
@@ -151,19 +190,16 @@ impl LyricsPane {
             24.0
         };
         let bottom_pad = if doc.is_synced { top_pad } else { 40.0 };
-        let text_w = (self.bounds.w - H_PADDING * 2.0).max(40.0);
 
+        self.lines_layout.clear();
+        self.lines_layout.reserve(self.normal_heights.len());
         let mut y = top_pad;
-        for (i, line) in doc.lines.iter().enumerate() {
-            let is_cur = self.current_index == Some(i);
-            let font_size = if is_cur { 19.0 } else { 15.0 };
-            let weight = if is_cur {
-                TextWeight::SemiBold
+        for (i, &nh) in self.normal_heights.iter().enumerate() {
+            let line_h = if self.current_index == Some(i) {
+                cur_h.unwrap_or(nh)
             } else {
-                TextWeight::Normal
+                nh
             };
-            let (_, h) = d2d.measure_text(&line.text, font_size, weight, text_w, true);
-            let line_h = h.max(if is_cur { 28.0 } else { 24.0 });
             y += LINE_MARGIN_Y;
             self.lines_layout.push(MeasuredLine { y, h: line_h });
             y += line_h + LINE_MARGIN_Y;

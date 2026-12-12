@@ -127,6 +127,10 @@ pub struct TrackListPane {
     rect_scrollbar: RectF,
     rect_status: RectF,
     number_col_width: f32,
+    // 分组按钮文本测量缓存（避免每帧重绘重复创建 IDWriteTextLayout）
+    cached_group_key: (String, usize, i32),
+    cached_group_name_w: f32,
+    cached_group_count_w: f32,
 }
 
 impl TrackListPane {
@@ -168,6 +172,9 @@ impl TrackListPane {
             rect_scrollbar: RectF::default(),
             rect_status: RectF::default(),
             number_col_width: 32.0,
+            cached_group_key: (String::new(), 0, 0),
+            cached_group_name_w: 48.0,
+            cached_group_count_w: 16.0,
         };
         pane.create_search_control();
         pane
@@ -290,9 +297,12 @@ impl TrackListPane {
         }
     }
 
-    pub fn update_track_metadata(&mut self, path: &str, duration: f64, has_lyrics: i32) {
+    pub fn update_track_metadata_batch(&mut self, updates: &HashMap<String, (f64, i32)>) {
+        if updates.is_empty() {
+            return;
+        }
         for t in &mut self.all_tracks {
-            if t.path.eq_ignore_ascii_case(path) {
+            if let Some(&(duration, has_lyrics)) = updates.get(&t.path.to_lowercase()) {
                 t.duration = duration;
                 t.has_lyrics = has_lyrics;
                 t.metadata_loaded = true;
@@ -526,7 +536,7 @@ impl TrackListPane {
         (total_h - self.rect_list.h).max(0.0)
     }
 
-    pub fn render(&self, d2d: &mut D2DRenderer) {
+    pub fn render(&mut self, d2d: &mut D2DRenderer) {
         if self.bounds.w <= 1.0 || self.bounds.h <= 1.0 {
             return;
         }
@@ -542,11 +552,23 @@ impl TrackListPane {
         );
         d2d.draw_svg_icon(icons::CHEVRON_DOWN, chevron_r, None, Some((COLOR_TEXT_DIM, 1.5)));
         let count_str = self.group_track_count.to_string();
-        let (count_w, _) = d2d.measure_text(&count_str, 11.0, TextWeight::Normal, 60.0, false);
-        let count_w = count_w.ceil().max(10.0);
-        let max_name_w = (chevron_r.x - self.rect_group_btn.x - 10.0 - 8.0 - count_w - 8.0).max(16.0);
-        let (raw_name_w, _) = d2d.measure_text(&self.group_name, 12.0, TextWeight::Normal, max_name_w, false);
-        let name_w = raw_name_w.ceil().min(max_name_w);
+        let btn_w_key = self.rect_group_btn.w.round() as i32;
+        if self.cached_group_key.0 != self.group_name
+            || self.cached_group_key.1 != self.group_track_count
+            || self.cached_group_key.2 != btn_w_key
+        {
+            let (cw, _) = d2d.measure_text(&count_str, 11.0, TextWeight::Normal, 60.0, false);
+            let count_w = cw.ceil().max(10.0);
+            let max_name_w =
+                (chevron_r.x - self.rect_group_btn.x - 10.0 - 8.0 - count_w - 8.0).max(16.0);
+            let (nw, _) =
+                d2d.measure_text(&self.group_name, 12.0, TextWeight::Normal, max_name_w, false);
+            self.cached_group_count_w = count_w;
+            self.cached_group_name_w = nw.ceil().min(max_name_w);
+            self.cached_group_key = (self.group_name.clone(), self.group_track_count, btn_w_key);
+        }
+        let count_w = self.cached_group_count_w;
+        let name_w = self.cached_group_name_w;
 
         let name_rect = RectF::new(
             self.rect_group_btn.x + 10.0,
