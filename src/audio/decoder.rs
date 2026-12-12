@@ -1,25 +1,29 @@
 use std::fs::File;
 use std::path::Path;
 
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 /// 基于 Symphonia 的纯 Rust 音频解码器，支持多声道混音至目标声道数及线性重采样。
 pub struct AudioDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     src_sample_rate: u32,
     src_channels: usize,
     duration_seconds: f64,
     current_frame: u64,
 
+    /// 复用的解码采样缓冲（避免音频线程热循环每包堆分配）
+    sample_buf: Option<SampleBuffer<f32>>,
+    sample_buf_spec: Option<SignalSpec>,
     /// 解码后归一为立体声（交错 L/R f32）的缓冲队列
     stereo_buf: Vec<f32>,
     stereo_pos: usize,
@@ -63,6 +67,7 @@ impl AudioDecoder {
         let track_id = track.id;
         let params = track.codec_params.clone();
 
+        let time_base = params.time_base;
         let src_sample_rate = params.sample_rate.unwrap_or(44_100);
         let src_channels = params.channels.map(|c| c.count()).unwrap_or(2).max(1);
 
@@ -76,10 +81,13 @@ impl AudioDecoder {
             format,
             decoder,
             track_id,
+            time_base,
             src_sample_rate,
             src_channels,
             duration_seconds,
             current_frame: 0,
+            sample_buf: None,
+            sample_buf_spec: None,
             stereo_buf: Vec::new(),
             stereo_pos: 0,
             resample_frac: 0.0,
@@ -131,7 +139,16 @@ impl AudioDecoder {
         self.resample_frac = 0.0;
         self.has_last = false;
         self.eof = false;
-        self.current_frame = seeked.actual_ts;
+        // 将容器 time_base 时间戳换算为真实秒数，再转源采样率帧号（修复 M4A/MP4/MKV 跳转错位）
+        let actual_secs = self
+            .time_base
+            .map(|tb| {
+                let t = tb.calc_time(seeked.actual_ts);
+                t.seconds as f64 + t.frac
+            })
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or(clamped);
+        self.current_frame = (actual_secs * self.src_sample_rate as f64).round().max(0.0) as u64;
         Ok(())
     }
 
@@ -147,6 +164,11 @@ impl AudioDecoder {
         }
         let max_frames = out.len() / target_channels;
         let mut written = 0usize;
+
+        // 若缓冲为空先解码首包，保证使用真实解码后的 src_sample_rate 计算重采样步长
+        if self.stereo_pos + 2 > self.stereo_buf.len() && !self.eof {
+            self.fill_next_packet();
+        }
 
         if self.src_sample_rate == target_sample_rate {
             while written < max_frames {
@@ -279,7 +301,17 @@ impl AudioDecoder {
             self.src_channels = channels;
             self.src_sample_rate = spec.rate;
 
-            let mut sample_buf = SampleBuffer::<f32>::new(frames as u64, spec);
+            let need_realloc = match (&self.sample_buf, &self.sample_buf_spec) {
+                (Some(buf), Some(prev_spec)) => {
+                    *prev_spec != spec || buf.capacity() < frames * channels
+                }
+                _ => true,
+            };
+            if need_realloc {
+                self.sample_buf = Some(SampleBuffer::<f32>::new(frames as u64, spec));
+                self.sample_buf_spec = Some(spec);
+            }
+            let sample_buf = self.sample_buf.as_mut().unwrap();
             sample_buf.copy_interleaved_ref(decoded);
             let samples = sample_buf.samples();
 
@@ -294,8 +326,17 @@ impl AudioDecoder {
                 2 => {
                     self.stereo_buf.extend_from_slice(samples);
                 }
+                4 => {
+                    // Quad (FL, FR, RL, RR) 正确左右对称下混
+                    for chunk in samples.chunks_exact(4) {
+                        let l = chunk[0] + chunk[2] * 0.707;
+                        let r = chunk[1] + chunk[3] * 0.707;
+                        self.stereo_buf.push(l.clamp(-1.0, 1.0));
+                        self.stereo_buf.push(r.clamp(-1.0, 1.0));
+                    }
+                }
                 n => {
-                    // 多声道下混至立体声（保留 L/R，并将中置/环绕衰减叠加）
+                    // 3.0 / 5.0 / 5.1 / 7.1 多声道下混至立体声（FL/FR + 中置 + 环绕）
                     for chunk in samples.chunks_exact(n) {
                         let mut l = chunk[0];
                         let mut r = chunk[1];
@@ -304,9 +345,16 @@ impl AudioDecoder {
                             l += c;
                             r += c;
                         }
-                        if n >= 6 {
+                        if n == 5 {
+                            l += chunk[3] * 0.5;
+                            r += chunk[4] * 0.5;
+                        } else if n >= 6 {
                             l += chunk[4] * 0.5;
                             r += chunk[5] * 0.5;
+                            if n >= 8 {
+                                l += chunk[6] * 0.5;
+                                r += chunk[7] * 0.5;
+                            }
                         }
                         self.stereo_buf.push(l.clamp(-1.0, 1.0));
                         self.stereo_buf.push(r.clamp(-1.0, 1.0));

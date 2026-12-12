@@ -20,7 +20,6 @@ pub struct FilledMetadata {
     pub path: String,
     pub duration: f64,
     pub has_lyrics: i32,
-    pub loudness_gain_db: Option<f32>,
     pub loudness_rms_db: Option<f32>,
 }
 
@@ -143,23 +142,25 @@ fn worker_loop(shared: Arc<Shared>) {
         };
 
         let p = Path::new(&path);
-        let duration = if p.exists() {
-            scanner::probe_duration(p)
+        let (duration, loudness_rms_db) = if p.exists() {
+            if let Some(probe) = dsp::probe_track_audio(p) {
+                let dur = if probe.duration > 0.0 {
+                    probe.duration
+                } else {
+                    scanner::probe_duration(p)
+                };
+                (dur, probe.rms_db)
+            } else {
+                (scanner::probe_duration(p), None)
+            }
         } else {
-            0.0
+            (0.0, None)
         };
         let has_lyrics = if finder::find_lyrics_file(&path).is_some() {
             1
         } else {
             0
         };
-        let analysis = if p.exists() {
-            dsp::analyze_track_loudness(p)
-        } else {
-            None
-        };
-        let loudness_gain_db = analysis.map(|a| a.gain_db);
-        let loudness_rms_db = analysis.map(|a| a.rms_db);
 
         if shared.cancelled.load(Ordering::SeqCst) {
             break;
@@ -170,7 +171,6 @@ fn worker_loop(shared: Arc<Shared>) {
                 path,
                 duration,
                 has_lyrics,
-                loudness_gain_db,
                 loudness_rms_db,
             });
         }

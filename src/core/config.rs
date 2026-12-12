@@ -81,9 +81,7 @@ pub struct Config {
     #[serde(default)]
     pub play_mode: i32, // 0 顺序 / 1 列表循环 / 2 单曲循环
 
-    // ---- 护耳 / 音量上限 / 响度均衡 ----
-    #[serde(default = "default_true")]
-    pub loudness_norm_enabled: bool,
+    // ---- 护耳 / 音量上限 ----
     #[serde(default = "default_true")]
     pub limiter_enabled: bool,
     #[serde(default = "default_true")]
@@ -152,7 +150,6 @@ impl Default for Config {
             volume_percent: 80,
             muted: false,
             play_mode: 0,
-            loudness_norm_enabled: true,
             limiter_enabled: true,
             log_volume_curve: true,
             default_new_device_ceiling: 15,

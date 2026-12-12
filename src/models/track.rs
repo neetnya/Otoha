@@ -32,12 +32,12 @@ pub struct Track {
     pub added_order: i32,
     #[serde(default = "default_has_lyrics")]
     pub has_lyrics: i32,
-    /// 后台分析缓存的曲目响度补偿（dB，目标 -18 dBFS RMS）；None 表示尚未扫描。
-    #[serde(default)]
-    pub loudness_gain_db: Option<f32>,
-    /// 后台分析缓存的曲目原始门控 RMS（dBFS，100 dB 基准约 -7 dBFS）；用于按“100dB × 上限%”封顶。
+    /// 后台分析缓存的曲目原始门控 RMS（dBFS，100 dB 基准约 -7 dBFS）；仅只读用于按“ref_db × 上限%”封顶。
     #[serde(default)]
     pub loudness_rms_db: Option<f32>,
+    /// 是否已完成过响度测算尝试（避免损坏/静音/不支持文件每次启动重复重扫）。
+    #[serde(default)]
+    pub loudness_analyzed: bool,
 }
 
 impl Track {
@@ -116,8 +116,8 @@ impl Track {
             metadata_loaded: false,
             added_order,
             has_lyrics: -1,
-            loudness_gain_db: None,
             loudness_rms_db: None,
+            loudness_analyzed: false,
         }
     }
 }

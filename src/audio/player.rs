@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::audio::decoder::AudioDecoder;
 use crate::audio::dsp::{self, DspParams, DspProcessor};
-use crate::audio::wasapi_out::{self, AudioDeviceInfo, WasapiOut, WindowsVolumeState};
+use crate::audio::wasapi_out::{AudioDeviceInfo, DeviceMonitor, WasapiOut, WindowsVolumeState};
 use crate::core::log;
 use crate::native::win32::{
     WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_PLAYBACK_ENDED, WM_APP_PLAYBACK_FAILED,
@@ -51,6 +51,7 @@ enum Command {
     Pause,
     Resume,
     Stop,
+    StopSync(SyncSender<()>),
     Seek(f64),
     Shutdown,
 }
@@ -66,7 +67,7 @@ struct SharedState {
     mode: AtomicU8,
     generation: AtomicU64,
 
-    // 护耳 / 方案 B Windows 音量反向抵消上限 / 响度均衡参数（音频线程无锁读取）
+    // 护耳 / 方案 B Windows 音量反向抵消上限（音频线程无锁读取，永不做数字放大）
     active_ceiling_percent: AtomicI32,
     active_ceiling_db_bits: AtomicU32, // f32::NAN 表示按曲线估算，有限值表示精确标定 dB
     default_new_device_ceiling: AtomicI32,
@@ -77,11 +78,9 @@ struct SharedState {
     win_vol_max_db_bits: AtomicU32,
     win_comp_db_bits: AtomicU32,       // 当前生效的稳态反向抵消衰减 dB (<= 0.0)
     win_peak_limit_db_bits: AtomicU32, // 软限幅器峰值天花板 dB (<= 0.0)
-    loudness_norm_enabled: AtomicBool,
     limiter_enabled: AtomicBool,
     log_volume_curve: AtomicBool,
-    track_gain_db_bits: AtomicU32, // f32::NAN 表示尚未扫描
-    track_rms_db_bits: AtomicU32,  // f32::NAN 表示尚未扫描
+    track_rms_db_bits: AtomicU32, // f32::NAN 表示尚未扫描
 
     device_ceilings: Mutex<HashMap<String, i32>>,
     device_ceiling_dbs: Mutex<HashMap<String, f32>>,
@@ -113,10 +112,8 @@ impl SharedState {
             win_vol_max_db_bits: AtomicU32::new(0.0f32.to_bits()),
             win_comp_db_bits: AtomicU32::new(0.0f32.to_bits()),
             win_peak_limit_db_bits: AtomicU32::new(0.0f32.to_bits()),
-            loudness_norm_enabled: AtomicBool::new(true),
             limiter_enabled: AtomicBool::new(true),
             log_volume_curve: AtomicBool::new(true),
-            track_gain_db_bits: AtomicU32::new(f32::NAN.to_bits()),
             track_rms_db_bits: AtomicU32::new(f32::NAN.to_bits()),
             device_ceilings: Mutex::new(HashMap::new()),
             device_ceiling_dbs: Mutex::new(HashMap::new()),
@@ -128,46 +125,42 @@ impl SharedState {
     }
 
     fn post_ui(&self, msg: u32) {
+        self.post_ui_with_wparam(msg, 0);
+    }
+
+    fn post_ui_with_wparam(&self, msg: u32, wparam: usize) {
         if let Ok(g) = self.notify_hwnd.lock() {
             if let Some(raw) = *g {
                 unsafe {
-                    let _ = PostMessageW(HWND(raw as *mut _), msg, None, None);
+                    let _ = PostMessageW(HWND(raw as *mut _), msg, WPARAM(wparam), None);
                 }
             }
         }
     }
 
     fn dsp_params(&self) -> DspParams {
-        let g = f32::from_bits(self.track_gain_db_bits.load(Ordering::Relaxed));
         let comp = f32::from_bits(self.win_comp_db_bits.load(Ordering::Relaxed));
         let peak_lim = f32::from_bits(self.win_peak_limit_db_bits.load(Ordering::Relaxed));
         DspParams {
             volume: f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
             muted: self.muted.load(Ordering::Relaxed),
             win_compensation_db: if comp.is_finite() { comp.min(0.0) } else { 0.0 },
-            win_peak_limit_db: if peak_lim.is_finite() { peak_lim.min(0.0) } else { 0.0 },
-            loudness_norm_enabled: self.loudness_norm_enabled.load(Ordering::Relaxed),
+            win_peak_limit_db: if peak_lim.is_finite() {
+                peak_lim.min(0.0)
+            } else {
+                0.0
+            },
             limiter_enabled: self.limiter_enabled.load(Ordering::Relaxed),
             log_volume_curve: self.log_volume_curve.load(Ordering::Relaxed),
-            track_gain_db: if g.is_finite() { Some(g) } else { None },
         }
     }
 
-    fn current_played_rms_db(&self) -> f32 {
-        let norm_on = self.loudness_norm_enabled.load(Ordering::Relaxed);
+    fn current_track_rms_db(&self) -> f32 {
         let raw_rms = f32::from_bits(self.track_rms_db_bits.load(Ordering::Relaxed));
-        let gain = f32::from_bits(self.track_gain_db_bits.load(Ordering::Relaxed));
         if raw_rms.is_finite() {
-            if norm_on && gain.is_finite() {
-                (raw_rms + gain.clamp(-24.0, 14.0)).clamp(-60.0, 0.0)
-            } else {
-                raw_rms.clamp(-60.0, 0.0)
-            }
-        } else if norm_on {
-            // 未扫描曲目启用实时 AGC 时目标也是 -18 dBFS（~89 dB）
-            dsp::TARGET_RMS_DB
+            raw_rms.clamp(-60.0, 0.0)
         } else {
-            // 未扫描且未均衡时按保守 100 dB（-7 dBFS）估算，防止未扫描过响曲目爆耳
+            // 未扫描曲目按保守 100 dB（-7 dBFS）估算，防止爆耳
             dsp::spl_db_to_dbfs(100)
         }
     }
@@ -177,7 +170,10 @@ impl SharedState {
         let ceiling_ref_db = self.ceiling_ref_db.load(Ordering::Relaxed).clamp(60, 110);
         let win_scalar = f32::from_bits(self.win_vol_scalar_bits.load(Ordering::Relaxed));
         if !win_scalar.is_finite() || ceiling_pct >= 100 {
-            let old = f32::from_bits(self.win_comp_db_bits.swap(0.0f32.to_bits(), Ordering::Relaxed));
+            let old = f32::from_bits(
+                self.win_comp_db_bits
+                    .swap(0.0f32.to_bits(), Ordering::Relaxed),
+            );
             self.win_peak_limit_db_bits
                 .store(0.0f32.to_bits(), Ordering::Relaxed);
             return old < -0.25;
@@ -195,20 +191,26 @@ impl SharedState {
                 .store(win_db.to_bits(), Ordering::Relaxed);
         }
 
-        let played_rms_db = self.current_played_rms_db();
+        let track_rms_db = self.current_track_rms_db();
         let (comp_db, peak_limit_db) = dsp::compute_windows_compensation_db(
             ceiling_pct,
             ceiling_ref_db,
-            if exact_db.is_finite() { Some(exact_db) } else { None },
-            win_scalar,
+            if exact_db.is_finite() {
+                Some(exact_db)
+            } else {
+                None
+            },
             win_db,
             min_db,
             max_db,
-            played_rms_db,
+            track_rms_db,
         );
         self.win_peak_limit_db_bits
             .store(peak_limit_db.to_bits(), Ordering::Relaxed);
-        let old = f32::from_bits(self.win_comp_db_bits.swap(comp_db.to_bits(), Ordering::Relaxed));
+        let old = f32::from_bits(
+            self.win_comp_db_bits
+                .swap(comp_db.to_bits(), Ordering::Relaxed),
+        );
         (old < -0.25) != (comp_db < -0.25)
     }
 
@@ -247,21 +249,34 @@ impl SharedState {
             .store(exact_db.to_bits(), Ordering::SeqCst);
         let _ = self.recompute_compensation();
 
-        let changed = self
-            .current_device
+        self.current_device
             .lock()
             .map(|mut cur| {
-                let diff = cur.as_ref().map(|d| d.id != dev.id || d.name != dev.name).unwrap_or(true);
+                let diff = cur
+                    .as_ref()
+                    .map(|d| d.id != dev.id || d.name != dev.name)
+                    .unwrap_or(true);
                 *cur = Some(dev);
                 diff
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
 
-        changed
+    fn clear_track_state(&self) {
+        self.is_playing.store(false, Ordering::Relaxed);
+        self.is_paused.store(false, Ordering::Relaxed);
+        self.has_track.store(false, Ordering::Relaxed);
+        self.position_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
+        self.duration_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
+        if let Ok(mut g) = self.current_path.lock() {
+            *g = None;
+        }
     }
 }
 
-/// 线程安全的播放器外观：独立无 GC 音频线程驱动 Symphonia + DSP 护耳/响度均衡 + WASAPI。
+/// 线程安全的播放器外观：独立无 GC 音频线程驱动 Symphonia + DSP 护耳封顶 + WASAPI。
 pub struct Player {
     tx: Sender<Command>,
     shared: Arc<SharedState>,
@@ -291,6 +306,10 @@ impl Player {
         if let Ok(mut g) = self.shared.notify_hwnd.lock() {
             *g = Some(hwnd.0 as isize);
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::SeqCst)
     }
 
     pub fn current_device(&self) -> Option<AudioDeviceInfo> {
@@ -334,7 +353,11 @@ impl Player {
 
     pub fn active_compensation_db(&self) -> f32 {
         let comp = f32::from_bits(self.shared.win_comp_db_bits.load(Ordering::Relaxed));
-        if comp.is_finite() { comp } else { 0.0 }
+        if comp.is_finite() {
+            comp
+        } else {
+            0.0
+        }
     }
 
     pub fn sync_protection_config(
@@ -343,7 +366,6 @@ impl Player {
         device_ceiling_dbs: HashMap<String, f32>,
         default_new_device_ceiling: i32,
         ceiling_ref_db: i32,
-        loudness_norm_enabled: bool,
         limiter_enabled: bool,
         log_volume_curve: bool,
     ) {
@@ -354,9 +376,6 @@ impl Player {
         self.shared
             .ceiling_ref_db
             .store(ceiling_ref_db.clamp(60, 110), Ordering::SeqCst);
-        self.shared
-            .loudness_norm_enabled
-            .store(loudness_norm_enabled, Ordering::Relaxed);
         self.shared
             .limiter_enabled
             .store(limiter_enabled, Ordering::Relaxed);
@@ -412,12 +431,8 @@ impl Player {
         let _ = self.shared.recompute_compensation();
     }
 
-    pub fn set_track_loudness(&self, gain_db: Option<f32>, rms_db: Option<f32>) {
-        let g = gain_db.filter(|v| v.is_finite()).unwrap_or(f32::NAN);
+    pub fn set_track_rms_db(&self, rms_db: Option<f32>) {
         let r = rms_db.filter(|v| v.is_finite()).unwrap_or(f32::NAN);
-        self.shared
-            .track_gain_db_bits
-            .store(g.to_bits(), Ordering::Relaxed);
         self.shared
             .track_rms_db_bits
             .store(r.to_bits(), Ordering::Relaxed);
@@ -485,20 +500,14 @@ impl Player {
         self.shared.mode.store(mode as u8, Ordering::Relaxed);
     }
 
-    pub fn play(
-        &self,
-        path: String,
-        start_seconds: f64,
-        track_gain_db: Option<f32>,
-        track_rms_db: Option<f32>,
-    ) {
+    pub fn play(&self, path: String, start_seconds: f64, track_rms_db: Option<f32>) {
         let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = if start_seconds.is_finite() {
             start_seconds.max(0.0)
         } else {
             0.0
         };
-        self.set_track_loudness(track_gain_db, track_rms_db);
+        self.set_track_rms_db(track_rms_db);
         if let Ok(mut g) = self.shared.current_path.lock() {
             *g = Some(path.clone());
         }
@@ -512,20 +521,14 @@ impl Player {
         });
     }
 
-    pub fn load(
-        &self,
-        path: String,
-        start_seconds: f64,
-        track_gain_db: Option<f32>,
-        track_rms_db: Option<f32>,
-    ) {
+    pub fn load(&self, path: String, start_seconds: f64, track_rms_db: Option<f32>) {
         let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = if start_seconds.is_finite() {
             start_seconds.max(0.0)
         } else {
             0.0
         };
-        self.set_track_loudness(track_gain_db, track_rms_db);
+        self.set_track_rms_db(track_rms_db);
         if let Ok(mut g) = self.shared.current_path.lock() {
             *g = Some(path.clone());
         }
@@ -566,26 +569,28 @@ impl Player {
 
     pub fn stop(&self) {
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.clear_track_state();
         let _ = self.tx.send(Command::Stop);
     }
 
+    /// 同步停止并等待音频线程释放当前文件句柄（用于删除正在播放的文件前，最多等待 300ms）。
+    pub fn stop_sync(&self) {
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.clear_track_state();
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        if self.tx.send(Command::StopSync(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_millis(300));
+        }
+    }
+
     pub fn seek(&self, seconds: f64) {
-        let clamped = if seconds.is_finite() {
-            seconds.max(0.0)
-        } else {
-            0.0
-        };
-        let _ = self.tx.send(Command::Seek(clamped));
-    }
-
-    pub fn has_output_device() -> bool {
-        wasapi_out::has_output_device()
-    }
-}
-
-impl Default for Player {
-    fn default() -> Self {
-        Self::new()
+        if seconds.is_finite() {
+            let clamped = seconds.max(0.0);
+            self.shared
+                .position_bits
+                .store(clamped.to_bits(), Ordering::Relaxed);
+            let _ = self.tx.send(Command::Seek(clamped));
+        }
     }
 }
 
@@ -598,15 +603,43 @@ impl Drop for Player {
     }
 }
 
+fn try_reopen_output(
+    monitor: &mut DeviceMonitor,
+    shared: &SharedState,
+    output: &mut Option<WasapiOut>,
+) -> bool {
+    *output = None;
+    match monitor.open_default_output() {
+        Ok(mut new_out) => {
+            shared.apply_device(new_out.device.clone());
+            if let Some(vol) = new_out.read_windows_volume() {
+                let _ = shared.update_windows_volume(vol);
+            }
+            shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+            if new_out.start().is_ok() {
+                *output = Some(new_out);
+                return true;
+            }
+            false
+        }
+        Err(e) => {
+            log::warn(&format!("热重建 WASAPI 音频设备失败: {e}"));
+            false
+        }
+    }
+}
+
 fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
+    let mut monitor = DeviceMonitor::new();
+
     // 启动时立刻探测默认设备与 Windows 系统音量，套用对应上限
-    if let Some(dev) = wasapi_out::default_device_info() {
+    if let Some(dev) = monitor.default_device_info() {
         shared.apply_device(dev);
-        if let Some(vol) = wasapi_out::default_device_volume() {
+        if let Some(vol) = monitor.default_device_volume() {
             let _ = shared.update_windows_volume(vol);
         }
         shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
@@ -618,6 +651,7 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
     let mut playing = false;
     let mut sample_scratch: Vec<f32> = Vec::new();
     let mut active_path: Option<String> = None;
+    let mut active_generation: u64 = 0;
     let mut last_device_poll = Instant::now();
 
     loop {
@@ -627,29 +661,34 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
                 Ok(cmd) => {
                     if !handle_command(
                         cmd,
+                        &mut monitor,
                         &shared,
                         &mut decoder,
                         &mut output,
                         &mut dsp,
                         &mut playing,
                         &mut active_path,
+                        &mut active_generation,
                     ) {
                         break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut notify = false;
-                    if let Some(dev) = wasapi_out::default_device_info() {
+                    if let Some(dev) = monitor.default_device_info() {
                         if shared.apply_device(dev.clone()) {
                             log::info(&format!("检测到默认音频设备切换: {}", dev.name));
-                            // 丢弃旧设备输出句柄，下次恢复播放时直接按新设备重建
-                            if output.as_ref().map(|o| o.device.id != dev.id).unwrap_or(false) {
+                            if output
+                                .as_ref()
+                                .map(|o| o.device.id != dev.id)
+                                .unwrap_or(false)
+                            {
                                 output = None;
                             }
                             notify = true;
                         }
                     }
-                    if let Some(vol) = wasapi_out::default_device_volume() {
+                    if let Some(vol) = monitor.default_device_volume() {
                         if shared.update_windows_volume(vol) {
                             notify = true;
                         }
@@ -668,12 +707,14 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
         while let Ok(cmd) = rx.try_recv() {
             if !handle_command(
                 cmd,
+                &mut monitor,
                 &shared,
                 &mut decoder,
                 &mut output,
                 &mut dsp,
                 &mut playing,
                 &mut active_path,
+                &mut active_generation,
             ) {
                 should_exit = true;
                 break;
@@ -686,41 +727,22 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
             continue;
         }
 
-        // 每 400ms 检查一次默认设备热插拔（如插入耳机 / 连接蓝牙），无缝切流并先切安全上限再出声！
+        // 每 400ms 复用单一 COM 枚举器检查默认设备热插拔，无缝切流并先切安全上限再出声
         if last_device_poll.elapsed() >= Duration::from_millis(400) {
             last_device_poll = Instant::now();
-            if let Some(dev) = wasapi_out::default_device_info() {
+            if let Some(dev) = monitor.default_device_info() {
                 let device_changed = output
                     .as_ref()
                     .map(|o| o.device.id != dev.id)
                     .unwrap_or(true);
                 if device_changed {
                     log::info(&format!("播放中检测到音频设备热切换: {}", dev.name));
-                    shared.apply_device(dev);
-                    shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
-                    output = None;
-                    match WasapiOut::open_default() {
-                        Ok(mut new_out) => {
-                            shared.apply_device(new_out.device.clone());
-                            if let Some(vol) = new_out.read_windows_volume() {
-                                let _ = shared.update_windows_volume(vol);
-                            }
-                            if new_out.start().is_ok() {
-                                output = Some(new_out);
-                            } else {
-                                playing = false;
-                                shared.is_playing.store(false, Ordering::Relaxed);
-                                shared.is_paused.store(true, Ordering::Relaxed);
-                                continue;
-                            }
-                        }
-                        Err(e) => {
-                            log::warn(&format!("热切换音频设备失败: {e}"));
-                            playing = false;
-                            shared.is_playing.store(false, Ordering::Relaxed);
-                            shared.is_paused.store(true, Ordering::Relaxed);
-                            continue;
-                        }
+                    if !try_reopen_output(&mut monitor, &shared, &mut output) {
+                        playing = false;
+                        shared.is_playing.store(false, Ordering::Relaxed);
+                        shared.is_paused.store(true, Ordering::Relaxed);
+                        shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+                        continue;
                     }
                 }
             }
@@ -729,6 +751,7 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
         let (Some(ref mut dec), Some(ref mut out)) = (&mut decoder, &mut output) else {
             playing = false;
             shared.is_playing.store(false, Ordering::Relaxed);
+            shared.is_paused.store(true, Ordering::Relaxed);
             continue;
         };
 
@@ -738,21 +761,13 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
             Ok(a) => a,
             Err(e) => {
                 log::warn(&format!("音频设备中断，尝试热重建输出: {e}"));
-                output = None;
-                if let Ok(mut new_out) = WasapiOut::open_default() {
-                    shared.apply_device(new_out.device.clone());
-                    if let Some(vol) = new_out.read_windows_volume() {
-                        let _ = shared.update_windows_volume(vol);
-                    }
-                    shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
-                    if new_out.start().is_ok() {
-                        output = Some(new_out);
-                        continue;
-                    }
+                if try_reopen_output(&mut monitor, &shared, &mut output) {
+                    continue;
                 }
                 playing = false;
                 shared.is_playing.store(false, Ordering::Relaxed);
                 shared.is_paused.store(true, Ordering::Relaxed);
+                shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
                 continue;
             }
         };
@@ -798,7 +813,13 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
                 out.write_f32_frames(&sample_scratch[..needed_samples], read_frames as u32)
             {
                 log::warn(&format!("写入 WASAPI 缓冲失败，尝试热重建: {e}"));
-                output = None;
+                if try_reopen_output(&mut monitor, &shared, &mut output) {
+                    continue;
+                }
+                playing = false;
+                shared.is_playing.store(false, Ordering::Relaxed);
+                shared.is_paused.store(true, Ordering::Relaxed);
+                shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
                 continue;
             }
             shared
@@ -807,17 +828,36 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
         }
 
         if dec.is_eof() {
-            thread::sleep(Duration::from_millis(80));
-            out.stop();
+            // 等待约 35ms 让最后 25ms 共享缓冲排空，同时若收到新命令则立即打断
+            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(35)) {
+                if !handle_command(
+                    cmd,
+                    &mut monitor,
+                    &shared,
+                    &mut decoder,
+                    &mut output,
+                    &mut dsp,
+                    &mut playing,
+                    &mut active_path,
+                    &mut active_generation,
+                ) {
+                    break;
+                }
+                continue;
+            }
+            if let Some(out) = output.as_mut() {
+                out.stop();
+            }
             playing = false;
             shared.is_playing.store(false, Ordering::Relaxed);
             shared.is_paused.store(false, Ordering::Relaxed);
-            shared.post_ui(WM_APP_PLAYBACK_ENDED);
+            shared.post_ui_with_wparam(WM_APP_PLAYBACK_ENDED, active_generation as usize);
         }
     }
 
     drop(output);
     drop(decoder);
+    drop(monitor);
     unsafe {
         CoUninitialize();
     }
@@ -826,12 +866,14 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: Command,
+    monitor: &mut DeviceMonitor,
     shared: &SharedState,
     decoder: &mut Option<AudioDecoder>,
     output: &mut Option<WasapiOut>,
     dsp: &mut DspProcessor,
     playing: &mut bool,
     active_path: &mut Option<String>,
+    active_generation: &mut u64,
 ) -> bool {
     match cmd {
         Command::Shutdown => {
@@ -848,18 +890,17 @@ fn handle_command(
             *decoder = None;
             *active_path = None;
             *playing = false;
-            shared.is_playing.store(false, Ordering::Relaxed);
-            shared.is_paused.store(false, Ordering::Relaxed);
-            shared.has_track.store(false, Ordering::Relaxed);
-            shared
-                .position_bits
-                .store(0.0f64.to_bits(), Ordering::Relaxed);
-            shared
-                .duration_bits
-                .store(0.0f64.to_bits(), Ordering::Relaxed);
-            if let Ok(mut g) = shared.current_path.lock() {
-                *g = None;
+            shared.clear_track_state();
+        }
+        Command::StopSync(ack) => {
+            if let Some(out) = output.as_mut() {
+                out.reset();
             }
+            *decoder = None;
+            *active_path = None;
+            *playing = false;
+            shared.clear_track_state();
+            let _ = ack.send(());
         }
         Command::Pause => {
             if *playing {
@@ -874,28 +915,40 @@ fn handle_command(
         Command::Resume => {
             if decoder.is_some() {
                 // 恢复前确认默认设备未变
-                if let Some(dev) = wasapi_out::default_device_info() {
+                if let Some(dev) = monitor.default_device_info() {
                     if output.as_ref().map(|o| o.device.id != dev.id).unwrap_or(true) {
                         *output = None;
                     }
                 }
                 if output.is_none() {
-                    match WasapiOut::open_default() {
+                    match monitor.open_default_output() {
                         Ok(o) => {
-                            if shared.apply_device(o.device.clone()) {
+                            let mut notify = shared.apply_device(o.device.clone());
+                            if let Some(vol) = o.read_windows_volume() {
+                                notify |= shared.update_windows_volume(vol);
+                            }
+                            if notify {
                                 shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
                             }
                             *output = Some(o);
                         }
                         Err(e) => {
-                            report_failure(shared, active_path.as_deref(), &e);
+                            report_failure(
+                                shared,
+                                active_path.as_deref(),
+                                &e,
+                                *active_generation,
+                            );
                             return true;
                         }
                     }
                 }
                 if let Some(out) = output.as_mut() {
+                    if let Some(vol) = out.read_windows_volume() {
+                        let _ = shared.update_windows_volume(vol);
+                    }
                     if let Err(e) = out.start() {
-                        report_failure(shared, active_path.as_deref(), &e);
+                        report_failure(shared, active_path.as_deref(), &e, *active_generation);
                         return true;
                     }
                     *playing = true;
@@ -936,12 +989,15 @@ fn handle_command(
                 &path,
                 start_seconds,
                 true,
+                generation,
+                monitor,
                 shared,
                 decoder,
                 output,
                 dsp,
                 playing,
                 active_path,
+                active_generation,
             );
         }
         Command::Load {
@@ -956,12 +1012,15 @@ fn handle_command(
                 &path,
                 start_seconds,
                 false,
+                generation,
+                monitor,
                 shared,
                 decoder,
                 output,
                 dsp,
                 playing,
                 active_path,
+                active_generation,
             );
         }
     }
@@ -973,22 +1032,29 @@ fn open_track(
     path: &str,
     start_seconds: f64,
     auto_play: bool,
+    generation: u64,
+    monitor: &mut DeviceMonitor,
     shared: &SharedState,
     decoder: &mut Option<AudioDecoder>,
     output: &mut Option<WasapiOut>,
     dsp: &mut DspProcessor,
     playing: &mut bool,
     active_path: &mut Option<String>,
+    active_generation: &mut u64,
 ) {
     if let Some(out) = output.as_mut() {
         out.reset();
     }
     *playing = false;
+    *decoder = None;
+    *active_path = None;
+    *active_generation = generation;
 
     let pb = PathBuf::from(path);
     if !pb.exists() {
+        shared.clear_track_state();
         if auto_play {
-            report_failure(shared, Some(path), "文件不存在");
+            report_failure(shared, Some(path), "文件不存在", generation);
         }
         return;
     }
@@ -996,8 +1062,9 @@ fn open_track(
     let mut dec = match AudioDecoder::open(&pb) {
         Ok(d) => d,
         Err(e) => {
+            shared.clear_track_state();
             if auto_play {
-                report_failure(shared, Some(path), &e);
+                report_failure(shared, Some(path), &e, generation);
             } else {
                 log::warn(&format!("恢复加载失败 {path}: {e}"));
             }
@@ -1013,14 +1080,18 @@ fn open_track(
     }
 
     // 切歌前确认默认设备是否变更
-    if let Some(dev) = wasapi_out::default_device_info() {
-        if output.as_ref().map(|o| o.device.id != dev.id).unwrap_or(false) {
+    if let Some(dev) = monitor.default_device_info() {
+        if output
+            .as_ref()
+            .map(|o| o.device.id != dev.id)
+            .unwrap_or(false)
+        {
             *output = None;
         }
     }
 
     if output.is_none() {
-        match WasapiOut::open_default() {
+        match monitor.open_default_output() {
             Ok(o) => {
                 let mut notify = shared.apply_device(o.device.clone());
                 if let Some(vol) = o.read_windows_volume() {
@@ -1032,12 +1103,19 @@ fn open_track(
                 *output = Some(o);
             }
             Err(e) => {
+                shared.clear_track_state();
                 if auto_play {
-                    report_failure(shared, Some(path), &e);
+                    report_failure(shared, Some(path), &e, generation);
                 } else {
                     log::warn(&format!("打开音频设备失败: {e}"));
                 }
                 return;
+            }
+        }
+    } else if let Some(out) = output.as_ref() {
+        if let Some(vol) = out.read_windows_volume() {
+            if shared.update_windows_volume(vol) {
+                shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
             }
         }
     }
@@ -1058,23 +1136,30 @@ fn open_track(
     if auto_play {
         if let Some(out) = output.as_mut() {
             if let Err(e) = out.start() {
-                report_failure(shared, Some(path), &e);
+                shared.clear_track_state();
+                *decoder = None;
+                *active_path = None;
+                report_failure(shared, Some(path), &e, generation);
                 return;
             }
         }
         *playing = true;
         shared.is_playing.store(true, Ordering::Relaxed);
         shared.is_paused.store(false, Ordering::Relaxed);
-        shared.post_ui(WM_APP_PLAYBACK_STARTED);
+        shared.post_ui_with_wparam(WM_APP_PLAYBACK_STARTED, generation as usize);
     } else {
         shared.is_playing.store(false, Ordering::Relaxed);
         shared.is_paused.store(true, Ordering::Relaxed);
     }
 }
 
-fn report_failure(shared: &SharedState, path: Option<&str>, reason: &str) {
+fn report_failure(shared: &SharedState, path: Option<&str>, reason: &str, generation: u64) {
     let name = path
-        .and_then(|p| PathBuf::from(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|p| {
+            PathBuf::from(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
         .unwrap_or_default();
     let msg = if name.is_empty() {
         format!("播放失败：{reason}")
@@ -1086,5 +1171,5 @@ fn report_failure(shared: &SharedState, path: Option<&str>, reason: &str) {
         *g = Some(msg);
     }
     shared.is_playing.store(false, Ordering::Relaxed);
-    shared.post_ui(WM_APP_PLAYBACK_FAILED);
+    shared.post_ui_with_wparam(WM_APP_PLAYBACK_FAILED, generation as usize);
 }

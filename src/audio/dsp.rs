@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::path::Path;
 
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
+use symphonia::core::codecs::{CodecParameters, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -10,15 +10,10 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-/// 目标舒适响度（-18 dBFS RMS ≈ 标准 ReplayGain 89 dB SPL）。
-/// 100 dB 过响曲目会被自然压低 ~10-12 dB，过小声曲目会被温和拉齐。
-pub const TARGET_RMS_DB: f32 = -18.0;
 /// 默认上限基准响度（90 dB SPL ≈ -17.0 dBFS RMS）。
 /// 设定上限 X% 的物理含义为“入耳最大响度不超过 ref_db 曲目在 Windows X% 下的响度”。
 pub const DEFAULT_CEILING_REF_DB: i32 = 90;
 const NOISE_GATE_RMS_DB: f32 = -50.0;
-const MIN_TRACK_GAIN_DB: f32 = -24.0;
-const MAX_TRACK_GAIN_DB: f32 = 14.0;
 
 /// 将 ReplayGain/MP3Gain 标尺的 dB（89 dB ↔ -18 dBFS，90 dB ↔ -17 dBFS，100 dB ↔ -7 dBFS）
 /// 换算为数字音频 dBFS RMS。
@@ -27,9 +22,9 @@ pub fn spl_db_to_dbfs(spl_db: i32) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct LoudnessAnalysis {
-    pub rms_db: f32,
-    pub gain_db: f32,
+pub struct TrackAudioProbe {
+    pub duration: f64,
+    pub rms_db: Option<f32>,
 }
 
 /// 估算 Windows 系统音量标量百分比对应的设备 dB（贴合 Win7/10/11 标准音频对数曲线）。
@@ -42,22 +37,20 @@ pub fn estimate_windows_ceiling_db(ceiling_pct: i32, min_db: f32, max_db: f32) -
     (max_db + 34.0 * c.log10()).clamp(min_db, max_db)
 }
 
-/// 方案 B 升级版：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算反向抵消与峰值天花板。
+/// 方案 B：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算纯衰减反向抵消与峰值天花板（永不放大音频）。
 ///
 /// 返回 `(comp_db, peak_limit_db)`（均 <= 0.0）：
-/// - `comp_db`：施加在曲目上的稳态反向衰减 dB，使 `played_rms_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
-///   轻歌自动享有充足余量（拉高 Windows 音量能正常变响），直到触及 `ref_db × ceiling%` 才封顶；
-///   若关闭均衡播放高于 `ref_db` 的过响曲目，也会被准确压回 `ref_db × ceiling%`。
-/// - `peak_limit_db`：软限幅器的 PCM 峰值天花板，为稳态上限留出 10 dB 瞬态动态余量（不超过 0 dBFS），防止尖峰爆耳。
+/// - `comp_db`：稳态反向衰减 dB，使 `raw_rms_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
+///   轻歌自动享有充足余量（拉高 Windows 音量可正常变响），触及 `ref_db × ceiling%` 后再封顶。
+/// - `peak_limit_db`：软限幅器的 PCM 峰值天花板，为稳态上限留出 10 dB 瞬态余量（不超过 0 dBFS），防止尖峰爆耳。
 pub fn compute_windows_compensation_db(
     ceiling_pct: i32,
     ceiling_ref_db: i32,
     exact_ceiling_db: Option<f32>,
-    _win_scalar: f32,
     win_db: f32,
     min_db: f32,
     max_db: f32,
-    played_rms_db: f32,
+    track_rms_db: f32,
 ) -> (f32, f32) {
     let pct = ceiling_pct.clamp(1, 100);
     if pct >= 100 {
@@ -69,7 +62,7 @@ pub fn compute_windows_compensation_db(
     };
     let ref_rms_dbfs = spl_db_to_dbfs(ceiling_ref_db);
     let max_ear_rms_db = ref_rms_dbfs + target_win_db;
-    let cur_ear_rms_db = played_rms_db + win_db;
+    let cur_ear_rms_db = track_rms_db + win_db;
     let comp_db = -(cur_ear_rms_db - max_ear_rms_db).max(0.0);
 
     let ref_peak_dbfs = (ref_rms_dbfs + 10.0).min(0.0);
@@ -98,28 +91,20 @@ pub fn db_to_linear(db: f32) -> f32 {
 pub struct DspParams {
     pub volume: f32,
     pub muted: bool,
-    /// 反向抵消超出“100dB × 上限%”入耳响度的稳态衰减（dB，<= 0.0；0.0 表示未超上限，零缩放）。
+    /// 反向抵消超出“ref_db × 上限%”入耳响度的稳态衰减（dB，<= 0.0；0.0 表示未超上限，零缩放）。
     pub win_compensation_db: f32,
-    /// 软限幅器的 PCM 峰值天花板（dB，<= 0.0；保证瞬态峰值永远 <= 0 dBFS × 上限%）。
+    /// 软限幅器的 PCM 峰值天花板（dB，<= 0.0）。
     pub win_peak_limit_db: f32,
-    pub loudness_norm_enabled: bool,
     pub limiter_enabled: bool,
     pub log_volume_curve: bool,
-    /// 已缓存的单曲恒定响度补偿（dB）；None 表示尚未扫描，临时启用温和实时 AGC 兜底。
-    pub track_gain_db: Option<f32>,
 }
 
-/// 零分配实时音频 DSP 管线（运行于独立音频线程）：
-/// 1) 曲目级恒定响度均衡（或未扫描时的温和门控实时 AGC）
-/// 2) 对数/线性用户音量 × 当前输出设备物理上限
-/// 3) 立体声联动软限幅器（绝对锁死在设备物理上限以内，杜绝爆耳偷袭）
+/// 零分配实时音频 DSP 管线（运行于独立音频线程，只做纯衰减与保护，永不数字放大）：
+/// 1) 对数/线性用户音量 × Windows 超额反向抵消（<= 1.0）
+/// 2) 立体声联动软限幅器 + C¹ 连续软拐点防超冲（杜绝爆耳偷袭与削波谐波）
 pub struct DspProcessor {
     smoothed_user_gain: f32,
-    smoothed_norm_gain: f32,
-    // 未扫描曲目的实时慢速 RMS 兜底状态
-    agc_rms_sq: f32,
-    agc_gain: f32,
-    // 软限幅器包络状态
+    need_snap_gain: bool,
     limiter_env: f32,
 }
 
@@ -127,16 +112,13 @@ impl DspProcessor {
     pub fn new() -> Self {
         Self {
             smoothed_user_gain: 0.0,
-            smoothed_norm_gain: 1.0,
-            agc_rms_sq: 0.01,
-            agc_gain: 1.0,
+            need_snap_gain: true,
             limiter_env: 0.0,
         }
     }
 
     pub fn reset_for_new_track(&mut self) {
-        self.agc_rms_sq = 0.015; // 从偏保守响度起步，防止新歌开头爆响
-        self.agc_gain = 1.0;
+        self.need_snap_gain = true;
         self.limiter_env = 0.0;
     }
 
@@ -159,66 +141,30 @@ impl DspProcessor {
         } else {
             volume_to_gain(params.volume, params.log_volume_curve)
         };
-        let target_user_gain = user_vol * comp_linear;
+        let target_user_gain = (user_vol * comp_linear).clamp(0.0, 1.0);
+
+        if self.need_snap_gain {
+            // 新曲首帧直接对齐目标衰减，防止从上一首轻歌切到响歌时残留高增益
+            self.smoothed_user_gain = target_user_gain;
+            self.need_snap_gain = false;
+        }
 
         // 音量下压（系统音量突然拉高）用 2ms 极速衰减防爆冲；上调恢复用 15ms 丝滑过渡防咔哒声
         let vol_up_coeff = (-1.0 / (0.015 * sr)).exp();
         let vol_down_coeff = (-1.0 / (0.002 * sr)).exp();
 
-        // 实时 AGC 参数（仅在未扫描到单曲增益时生效）
-        let rms_alpha = (-1.0 / (0.35 * sr)).exp();
-        let agc_down_coeff = (-1.0 / (0.08 * sr)).exp(); // 遇到 100dB 爆响快速压低
-        let agc_up_coeff = (-1.0 / (1.80 * sr)).exp();   // 遇到小声歌缓慢自然抬升
-        let gate_sq = db_to_linear(NOISE_GATE_RMS_DB).powi(2);
-
-        // 限幅器：0.8ms 极速起控 + 90ms 自然释放，天花板锁死在 0 dBFS × 上限% 以内
+        // 限幅器：0.8ms 极速起控 + 90ms 自然释放 + C¹ 连续软拐点（knee = 0.85 * C）
         let lim_attack = (-1.0 / (0.0008 * sr)).exp();
         let lim_release = (-1.0 / (0.090 * sr)).exp();
         let peak_limit_linear = db_to_linear(params.win_peak_limit_db.min(0.0));
         let hard_ceiling = (peak_limit_linear * 0.98).max(1e-5);
-
-        let fixed_norm_gain = if !params.loudness_norm_enabled {
-            Some(1.0)
-        } else {
-            params.track_gain_db.map(|db| {
-                db_to_linear(db.clamp(MIN_TRACK_GAIN_DB, MAX_TRACK_GAIN_DB))
-            })
-        };
+        let soft_knee = hard_ceiling * 0.85;
+        let soft_span = (hard_ceiling - soft_knee).max(1e-6);
 
         for f in 0..frames {
             let base = f * channels;
 
-            // 1) 计算当前帧响度均衡增益
-            let norm_gain = if let Some(fixed) = fixed_norm_gain {
-                self.smoothed_norm_gain =
-                    vol_up_coeff * self.smoothed_norm_gain + (1.0 - vol_up_coeff) * fixed;
-                self.smoothed_norm_gain
-            } else {
-                // 未扫描曲目：实时门控 RMS 慢速跟踪
-                let mut frame_sq = 0.0f32;
-                for c in 0..channels.min(2) {
-                    let s = samples[base + c];
-                    frame_sq += s * s;
-                }
-                frame_sq /= channels.min(2) as f32;
-                self.agc_rms_sq = rms_alpha * self.agc_rms_sq + (1.0 - rms_alpha) * frame_sq;
-
-                if self.agc_rms_sq > gate_sq {
-                    let cur_db = 10.0 * self.agc_rms_sq.log10();
-                    let desired_db = (TARGET_RMS_DB - cur_db).clamp(-18.0, 12.0);
-                    let desired_lin = db_to_linear(desired_db);
-                    let coeff = if desired_lin < self.agc_gain {
-                        agc_down_coeff
-                    } else {
-                        agc_up_coeff
-                    };
-                    self.agc_gain = coeff * self.agc_gain + (1.0 - coeff) * desired_lin;
-                }
-                self.smoothed_norm_gain = self.agc_gain;
-                self.agc_gain
-            };
-
-            // 2) 应用用户音量 × Windows 超额反向抵消（下压 2ms 极速防冲，上调 15ms 丝滑过渡）
+            // 1) 应用用户音量 × Windows 超额反向抵消
             let v_coeff = if target_user_gain < self.smoothed_user_gain {
                 vol_down_coeff
             } else {
@@ -226,7 +172,7 @@ impl DspProcessor {
             };
             self.smoothed_user_gain =
                 v_coeff * self.smoothed_user_gain + (1.0 - v_coeff) * target_user_gain;
-            let total_gain = norm_gain * self.smoothed_user_gain;
+            let total_gain = self.smoothed_user_gain;
 
             let mut peak = 0.0f32;
             for c in 0..channels {
@@ -235,7 +181,7 @@ impl DspProcessor {
                 peak = peak.max(v.abs());
             }
 
-            // 3) 立体声联动软限幅器：绝对不允许突破当前设备的物理天花板
+            // 2) 立体声联动软限幅器：绝对锁死在设备天花板内，且拐点 C¹ 连续无阶跃失真
             if params.limiter_enabled {
                 let lim_coeff = if peak > self.limiter_env {
                     lim_attack
@@ -250,16 +196,15 @@ impl DspProcessor {
                         samples[base + c] *= reduction;
                     }
                 }
-                // 最终防超冲软钳位（tanh 过渡，防止瞬态尖峰超过 hard_ceiling）
                 for c in 0..channels {
                     let s = samples[base + c];
-                    if s.abs() > hard_ceiling * 0.95 {
-                        let norm = s / hard_ceiling;
-                        samples[base + c] = norm.tanh() * hard_ceiling;
+                    let a = s.abs();
+                    if a > soft_knee {
+                        let excess = (a - soft_knee) / soft_span;
+                        samples[base + c] = s.signum() * (soft_knee + soft_span * excess.tanh());
                     }
                 }
             } else {
-                // 即便关掉软限幅，仍保证不超过 0 dBFS 防 DAC 削波
                 for c in 0..channels {
                     samples[base + c] = samples[base + c].clamp(-1.0, 1.0);
                 }
@@ -268,9 +213,28 @@ impl DspProcessor {
     }
 }
 
-/// 后台快速响度分析：对曲目进行代表性片段抽样解码，计算门控 RMS 响度与峰值，
-/// 返回原始 RMS 响度（dBFS）与建议的恒定补偿增益（dB），供 `library.json` 持久化复用。
-pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
+fn compute_duration_secs(params: &CodecParameters) -> f64 {
+    if let (Some(n_frames), Some(tb)) = (params.n_frames, params.time_base) {
+        let t = tb.calc_time(n_frames);
+        let secs = t.seconds as f64 + t.frac;
+        if secs.is_finite() && secs > 0.0 {
+            return secs;
+        }
+    }
+    if let (Some(n_frames), Some(sr)) = (params.n_frames, params.sample_rate) {
+        if sr > 0 {
+            let secs = n_frames as f64 / sr as f64;
+            if secs.is_finite() && secs > 0.0 {
+                return secs;
+            }
+        }
+    }
+    0.0
+}
+
+/// 单次 Symphonia 探测同时获取曲目时长与只读门控 RMS 响度（dBFS），
+/// 供 `ref_db × 上限%` 精确封顶计算（绝不修改/放大原始音频），并复用 SampleBuffer 减少分配。
+pub fn probe_track_audio(path: &Path) -> Option<TrackAudioProbe> {
     let file = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -295,27 +259,28 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
     let track_id = track.id;
     let params = track.codec_params.clone();
     let sr = params.sample_rate.unwrap_or(44_100).max(8_000);
-    let duration_secs = params
-        .n_frames
-        .map(|n| n as f64 / sr as f64)
-        .unwrap_or(0.0);
+    let duration = compute_duration_secs(&params);
 
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
-        .ok()?;
+    let Ok(mut decoder) = symphonia::default::get_codecs().make(&params, &DecoderOptions::default())
+    else {
+        return Some(TrackAudioProbe {
+            duration,
+            rms_db: None,
+        });
+    };
 
-    // 抽样点：短曲直接扫前 24 秒；长曲在 15%/35%/55%/75% 四个位置各抽样 ~3.5 秒（单首仅需 ~20ms）
-    let sample_positions: Vec<f64> = if duration_secs > 45.0 {
+    // 抽样点：短曲直接扫前 24 秒；长曲在 15%/35%/55%/75% 四个位置各抽样 3 秒
+    let sample_positions: Vec<f64> = if duration > 45.0 {
         vec![
-            duration_secs * 0.15,
-            duration_secs * 0.35,
-            duration_secs * 0.55,
-            duration_secs * 0.75,
+            duration * 0.15,
+            duration * 0.35,
+            duration * 0.55,
+            duration * 0.75,
         ]
     } else {
         vec![0.0]
     };
-    let frames_per_window: usize = if sample_positions.len() > 1 {
+    let mut frames_per_window: usize = if sample_positions.len() > 1 {
         (sr as usize) * 3
     } else {
         (sr as usize) * 24
@@ -326,9 +291,11 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
     let mut gated_sample_count = 0u64;
     let mut ungated_energy_sum = 0.0f64;
     let mut ungated_sample_count = 0u64;
-    let mut max_peak = 0.0f32;
+    let mut sbuf: Option<SampleBuffer<f32>> = None;
+    let mut sbuf_spec: Option<SignalSpec> = None;
 
-    for &pos in &sample_positions {
+    for (idx, &pos) in sample_positions.iter().enumerate() {
+        let mut fallback_sequential = false;
         if pos > 0.5 {
             if probed
                 .format
@@ -341,9 +308,16 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
                 )
                 .is_err()
             {
-                break;
+                if idx == 0 {
+                    // 无索引不可寻址流：降级顺序解码前 24 秒，不再直接放弃
+                    frames_per_window = (sr as usize) * 24;
+                    fallback_sequential = true;
+                } else {
+                    break;
+                }
+            } else {
+                decoder.reset();
             }
-            decoder.reset();
         }
 
         let mut window_frames = 0usize;
@@ -370,16 +344,21 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
                 continue;
             }
             let spec = *decoded.spec();
-            let mut sbuf = SampleBuffer::<f32>::new(frames as u64, spec);
-            sbuf.copy_interleaved_ref(decoded);
-            let samples = sbuf.samples();
+            let ch = spec.channels.count().max(1);
+            let need_realloc = match (&sbuf, &sbuf_spec) {
+                (Some(b), Some(ps)) => *ps != spec || b.capacity() < frames * ch,
+                _ => true,
+            };
+            if need_realloc {
+                sbuf = Some(SampleBuffer::<f32>::new(frames as u64, spec));
+                sbuf_spec = Some(spec);
+            }
+            let buf = sbuf.as_mut().unwrap();
+            buf.copy_interleaved_ref(decoded);
+            let samples = buf.samples();
 
             let mut block_sq = 0.0f64;
             for &s in samples {
-                let a = s.abs();
-                if a > max_peak {
-                    max_peak = a;
-                }
                 block_sq += (s as f64) * (s as f64);
             }
             let n = samples.len() as u64;
@@ -395,6 +374,10 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
 
             window_frames += frames;
         }
+
+        if fallback_sequential {
+            break;
+        }
     }
 
     let rms_sq = if gated_sample_count > 1024 {
@@ -402,31 +385,22 @@ pub fn analyze_track_loudness(path: &Path) -> Option<LoudnessAnalysis> {
     } else if ungated_sample_count > 0 {
         ungated_energy_sum / ungated_sample_count as f64
     } else {
-        return None;
+        return Some(TrackAudioProbe {
+            duration,
+            rms_db: None,
+        });
     };
 
-    if rms_sq <= 1e-10 {
-        return None;
-    }
-
-    let rms_db = (10.0 * rms_sq.log10()) as f32;
-    let mut gain_db = (TARGET_RMS_DB - rms_db).clamp(MIN_TRACK_GAIN_DB, MAX_TRACK_GAIN_DB);
-
-    // 防止极高动态小声曲目过度拉高造成严重削波（留出 3dB 余量给软限幅平滑吸收）
-    if max_peak > 1e-4 {
-        let peak_db = 20.0 * max_peak.log10();
-        let max_safe_boost = 3.0 - peak_db;
-        if gain_db > max_safe_boost {
-            gain_db = max_safe_boost.clamp(MIN_TRACK_GAIN_DB, MAX_TRACK_GAIN_DB);
+    let rms_db = if rms_sq > 1e-10 {
+        let db = (10.0 * rms_sq.log10()) as f32;
+        if db.is_finite() {
+            Some((db * 10.0).round() / 10.0)
+        } else {
+            None
         }
-    }
-
-    if gain_db.is_finite() && rms_db.is_finite() {
-        Some(LoudnessAnalysis {
-            rms_db: (rms_db * 10.0).round() / 10.0,
-            gain_db: (gain_db * 10.0).round() / 10.0,
-        })
     } else {
         None
-    }
+    };
+
+    Some(TrackAudioProbe { duration, rms_db })
 }

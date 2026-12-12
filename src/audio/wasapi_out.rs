@@ -3,8 +3,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -40,6 +40,66 @@ pub struct WindowsVolumeState {
     pub max_db: f32,
 }
 
+/// RAII 事件句柄封装，避免初始化中途出错时泄漏内核句柄。
+struct OwnedEventHandle(HANDLE);
+
+impl Drop for OwnedEventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 复用的 COM 音频设备枚举器（运行于独立音频线程，避免每 400ms 重复 CoCreateInstance）。
+pub struct DeviceMonitor {
+    enumerator: Option<IMMDeviceEnumerator>,
+}
+
+impl DeviceMonitor {
+    pub fn new() -> Self {
+        let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+        Self { enumerator }
+    }
+
+    fn ensure_enumerator(&mut self) -> Option<&IMMDeviceEnumerator> {
+        if self.enumerator.is_none() {
+            self.enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+        }
+        self.enumerator.as_ref()
+    }
+
+    pub fn default_device_info(&mut self) -> Option<AudioDeviceInfo> {
+        let enumerator = self.ensure_enumerator()?;
+        unsafe {
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .ok()?;
+            Some(read_device_info(&device))
+        }
+    }
+
+    pub fn default_device_volume(&mut self) -> Option<WindowsVolumeState> {
+        let enumerator = self.ensure_enumerator()?;
+        unsafe {
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .ok()?;
+            read_device_volume(&device)
+        }
+    }
+
+    pub fn open_default_output(&mut self) -> Result<WasapiOut, String> {
+        let enumerator = self
+            .ensure_enumerator()
+            .ok_or_else(|| "创建音频设备枚举器失败".to_string())?;
+        WasapiOut::open_with_enumerator(enumerator)
+    }
+}
+
 /// 原生 WASAPI 共享模式、事件驱动音频输出。
 pub struct WasapiOut {
     audio_client: IAudioClient,
@@ -47,7 +107,7 @@ pub struct WasapiOut {
     endpoint_volume: Option<IAudioEndpointVolume>,
     vol_min_db: f32,
     vol_max_db: f32,
-    event_handle: HANDLE,
+    event_handle: OwnedEventHandle,
     pub device: AudioDeviceInfo,
     pub sample_rate: u32,
     pub channels: usize,
@@ -58,12 +118,8 @@ pub struct WasapiOut {
 }
 
 impl WasapiOut {
-    pub fn open_default() -> Result<Self, String> {
+    fn open_with_enumerator(enumerator: &IMMDeviceEnumerator) -> Result<Self, String> {
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("创建音频设备枚举器失败: {e}"))?;
-
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
                 .map_err(|e| format!("没有可用的默认音频输出设备: {e}"))?;
@@ -107,6 +163,15 @@ impl WasapiOut {
                 false
             };
 
+            if !(is_float && bits_per_sample == 32)
+                && !matches!(bits_per_sample, 16 | 24 | 32)
+            {
+                CoTaskMemFree(Some(mix_ptr as *const _));
+                return Err(format!(
+                    "不支持的 WASAPI 混音格式: float={is_float}, bits={bits_per_sample}"
+                ));
+            }
+
             // 25ms 低延迟缓冲周期（单位 100ns），保证拖动 Windows 系统音量时极速反向补偿无爆冲
             let buffer_duration_hns: i64 = 250_000;
             let init_res = audio_client.Initialize(
@@ -120,13 +185,13 @@ impl WasapiOut {
             CoTaskMemFree(Some(mix_ptr as *const _));
             init_res.map_err(|e| format!("初始化 WASAPI 共享模式失败: {e}"))?;
 
-            let event_handle = CreateEventW(None, false, false, None)
+            let raw_event = CreateEventW(None, false, false, None)
                 .map_err(|e| format!("创建音频事件句柄失败: {e}"))?;
+            let event_handle = OwnedEventHandle(raw_event);
 
-            if let Err(e) = audio_client.SetEventHandle(event_handle) {
-                let _ = CloseHandle(event_handle);
-                return Err(format!("绑定 WASAPI 事件失败: {e}"));
-            }
+            audio_client
+                .SetEventHandle(event_handle.0)
+                .map_err(|e| format!("绑定 WASAPI 事件失败: {e}"))?;
 
             let buffer_frames = audio_client
                 .GetBufferSize()
@@ -154,8 +219,25 @@ impl WasapiOut {
         }
     }
 
+    /// 按 WASAPI 事件驱动规范在 Start() 前预填极短静音帧，避免部分蓝牙/USB 声卡首帧爆音或阻塞。
+    pub fn prefill_silence(&self) {
+        if let Ok(avail) = self.available_frames() {
+            let prefill = avail.min(self.buffer_frames / 2).max(1).min(avail);
+            if prefill > 0 {
+                unsafe {
+                    if self.render_client.GetBuffer(prefill).is_ok() {
+                        let _ = self
+                            .render_client
+                            .ReleaseBuffer(prefill, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
         if !self.started {
+            self.prefill_silence();
             unsafe {
                 self.audio_client
                     .Start()
@@ -184,7 +266,7 @@ impl WasapiOut {
 
     /// 等待下一次 WASAPI 缓冲就绪信号（带超时，便于快速响应暂停/切歌/退出命令）。
     pub fn wait_for_buffer(&self, timeout_ms: u32) -> bool {
-        unsafe { WaitForSingleObject(self.event_handle, timeout_ms) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.event_handle.0, timeout_ms) == WAIT_OBJECT_0 }
     }
 
     pub fn read_windows_volume(&self) -> Option<WindowsVolumeState> {
@@ -211,7 +293,7 @@ impl WasapiOut {
         }
     }
 
-    /// 将交错 f32 采样写入 WASAPI 缓冲区。
+    /// 将交错 f32 采样写入 WASAPI 缓冲区（支持 32f / 16i / 24i / 32i 共享模式混音格式）。
     pub fn write_f32_frames(&self, samples: &[f32], frames: u32) -> Result<(), String> {
         if frames == 0 {
             return Ok(());
@@ -235,14 +317,33 @@ impl WasapiOut {
                 let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut i16, total_samples);
                 for i in 0..count {
                     let s = samples[i].clamp(-1.0, 1.0);
-                    dst[i] = (s * 32767.0) as i16;
+                    dst[i] = (s * 32767.0).round() as i16;
                 }
                 if count < total_samples {
                     dst[count..].fill(0);
                 }
-            } else {
-                let byte_len = total_samples * (self.bits_per_sample as usize / 8).max(1);
-                std::ptr::write_bytes(dst_ptr, 0, byte_len);
+            } else if self.bits_per_sample == 24 {
+                let dst = std::slice::from_raw_parts_mut(dst_ptr, total_samples * 3);
+                for i in 0..count {
+                    let s = samples[i].clamp(-1.0, 1.0);
+                    let v = (s * 8_388_607.0).round() as i32;
+                    let off = i * 3;
+                    dst[off] = (v & 0xFF) as u8;
+                    dst[off + 1] = ((v >> 8) & 0xFF) as u8;
+                    dst[off + 2] = ((v >> 16) & 0xFF) as u8;
+                }
+                if count < total_samples {
+                    dst[count * 3..].fill(0);
+                }
+            } else if self.bits_per_sample == 32 {
+                let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut i32, total_samples);
+                for i in 0..count {
+                    let s = samples[i].clamp(-1.0, 1.0);
+                    dst[i] = (s as f64 * 2_147_483_647.0).round() as i32;
+                }
+                if count < total_samples {
+                    dst[count..].fill(0);
+                }
             }
 
             self.render_client
@@ -256,15 +357,10 @@ impl WasapiOut {
 impl Drop for WasapiOut {
     fn drop(&mut self) {
         self.stop();
-        if !self.event_handle.is_invalid() && !self.event_handle.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.event_handle);
-            }
-        }
     }
 }
 
-/// 查询当前系统默认渲染音频设备的 ID 与友好名称（用于识别扬声器/耳机切换）。
+/// 查询当前系统默认渲染音频设备的 ID 与友好名称（供 UI 菜单偶发兜底调用）。
 pub fn default_device_info() -> Option<AudioDeviceInfo> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -276,7 +372,7 @@ pub fn default_device_info() -> Option<AudioDeviceInfo> {
     }
 }
 
-/// 查询当前系统默认渲染音频设备的 Windows 系统音量状态（标量百分比 + 实际 dB）。
+/// 查询当前系统默认渲染音频设备的 Windows 系统音量状态（供 UI 菜单即时显示）。
 pub fn default_device_volume() -> Option<WindowsVolumeState> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -284,23 +380,27 @@ pub fn default_device_volume() -> Option<WindowsVolumeState> {
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eMultimedia)
             .ok()?;
-        let ev: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-        let scalar = ev.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
-        let db = ev.GetMasterVolumeLevel().ok()?;
-        let mut min_db = -65.25f32;
-        let mut max_db = 0.0f32;
-        let mut inc_db = 0.0f32;
-        if ev.GetVolumeRange(&mut min_db, &mut max_db, &mut inc_db).is_err() {
-            min_db = -65.25;
-            max_db = 0.0;
-        }
-        Some(WindowsVolumeState {
-            scalar,
-            db,
-            min_db,
-            max_db,
-        })
+        read_device_volume(&device)
     }
+}
+
+unsafe fn read_device_volume(device: &IMMDevice) -> Option<WindowsVolumeState> {
+    let ev: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+    let scalar = ev.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
+    let db = ev.GetMasterVolumeLevel().ok()?;
+    let mut min_db = -65.25f32;
+    let mut max_db = 0.0f32;
+    let mut inc_db = 0.0f32;
+    if ev.GetVolumeRange(&mut min_db, &mut max_db, &mut inc_db).is_err() {
+        min_db = -65.25;
+        max_db = 0.0;
+    }
+    Some(WindowsVolumeState {
+        scalar,
+        db,
+        min_db,
+        max_db,
+    })
 }
 
 unsafe fn read_device_info(device: &IMMDevice) -> AudioDeviceInfo {

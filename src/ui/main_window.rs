@@ -107,7 +107,6 @@ const CMD_PROTECT_LOCK_CURRENT: u32 = 6600;
 const CMD_PROTECT_CEILING_100: u32 = 6608;
 const CMD_PROTECT_CEILING_CUSTOM: u32 = 6609;
 const CMD_PROTECT_DEFAULT_CEILING: u32 = 6610;
-const CMD_PROTECT_LOUDNESS_NORM: u32 = 6611;
 const CMD_PROTECT_LIMITER: u32 = 6612;
 const CMD_PROTECT_LOG_CURVE: u32 = 6613;
 const CMD_PROTECT_REF_DB: u32 = 6614;
@@ -290,7 +289,6 @@ impl MainWindow {
                 config.device_ceiling_dbs.clone(),
                 config.default_new_device_ceiling,
                 config.ceiling_ref_db,
-                config.loudness_norm_enabled,
                 config.limiter_enabled,
                 config.log_volume_curve,
             );
@@ -1242,8 +1240,7 @@ impl MainWindow {
         let mut paths = Vec::new();
         for g in &self.config.groups {
             for t in &g.tracks {
-                if !t.metadata_loaded || t.loudness_gain_db.is_none() || t.loudness_rms_db.is_none()
-                {
+                if !t.metadata_loaded || (!t.loudness_analyzed && t.loudness_rms_db.is_none()) {
                     paths.push(t.path.clone());
                 }
             }
@@ -1258,19 +1255,17 @@ impl MainWindow {
         if batch.is_empty() {
             return;
         }
-        // 增量就地更新时长、歌词状态与曲目响度数据，避免每批都全量排序与克隆曲库
+        // 增量就地更新时长、歌词状态与曲目只读 RMS 响度
         for item in &batch {
             for g in &mut self.config.groups {
                 for t in &mut g.tracks {
                     if t.path.eq_ignore_ascii_case(&item.path) {
                         t.duration = item.duration;
                         t.has_lyrics = item.has_lyrics;
-                        if item.loudness_gain_db.is_some() {
-                            t.loudness_gain_db = item.loudness_gain_db;
-                        }
                         if item.loudness_rms_db.is_some() {
                             t.loudness_rms_db = item.loudness_rms_db;
                         }
+                        t.loudness_analyzed = true;
                         t.metadata_loaded = true;
                     }
                 }
@@ -1279,24 +1274,21 @@ impl MainWindow {
                 if t.path.eq_ignore_ascii_case(&item.path) {
                     t.duration = item.duration;
                     t.has_lyrics = item.has_lyrics;
-                    if item.loudness_gain_db.is_some() {
-                        t.loudness_gain_db = item.loudness_gain_db;
-                    }
                     if item.loudness_rms_db.is_some() {
                         t.loudness_rms_db = item.loudness_rms_db;
                     }
+                    t.loudness_analyzed = true;
                     t.metadata_loaded = true;
                 }
             }
-            if (item.loudness_gain_db.is_some() || item.loudness_rms_db.is_some())
+            if item.loudness_rms_db.is_some()
                 && self
                     .active_track_path
                     .as_deref()
                     .map(|p| p.eq_ignore_ascii_case(&item.path))
                     .unwrap_or(false)
             {
-                self.player
-                    .set_track_loudness(item.loudness_gain_db, item.loudness_rms_db);
+                self.player.set_track_rms_db(item.loudness_rms_db);
             }
             self.list_pane
                 .update_track_metadata(&item.path, item.duration, item.has_lyrics);
@@ -1317,20 +1309,20 @@ impl MainWindow {
     // 播放控制
     // ------------------------------------------------------------------
 
-    fn track_loudness(&self, path: &str) -> (Option<f32>, Option<f32>) {
+    fn track_rms_db(&self, path: &str) -> Option<f32> {
         if let Some(t) = self.view.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
-            if t.loudness_gain_db.is_some() || t.loudness_rms_db.is_some() {
-                return (t.loudness_gain_db, t.loudness_rms_db);
+            if t.loudness_rms_db.is_some() {
+                return t.loudness_rms_db;
             }
         }
         for g in &self.config.groups {
             if let Some(t) = g.tracks.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
-                if t.loudness_gain_db.is_some() || t.loudness_rms_db.is_some() {
-                    return (t.loudness_gain_db, t.loudness_rms_db);
+                if t.loudness_rms_db.is_some() {
+                    return t.loudness_rms_db;
                 }
             }
         }
-        (None, None)
+        None
     }
 
     fn play_path(&mut self, path: &str, is_auto_advance: bool) {
@@ -1359,8 +1351,8 @@ impl MainWindow {
         }
         self.list_pane.set_playing_path(Some(path.to_string()));
         self.load_lyrics_async(path);
-        let (gain_db, rms_db) = self.track_loudness(path);
-        self.player.play(path.to_string(), 0.0, gain_db, rms_db);
+        let rms_db = self.track_rms_db(path);
+        self.player.play(path.to_string(), 0.0, rms_db);
         self.invalidate();
     }
 
@@ -1916,8 +1908,8 @@ impl MainWindow {
         }
 
         self.active_track_path = Some(last_path.clone());
-        let (gain_db, rms_db) = self.track_loudness(&last_path);
-        self.player.load(last_path.clone(), last_pos, gain_db, rms_db);
+        let rms_db = self.track_rms_db(&last_path);
+        self.player.load(last_path.clone(), last_pos, rms_db);
         self.current_index = self.index_of_path(&last_path);
         self.last_known_position = last_pos;
         self.playback_ended = false;
@@ -2165,7 +2157,6 @@ impl MainWindow {
             self.config.device_ceiling_dbs.clone(),
             self.config.default_new_device_ceiling,
             self.config.ceiling_ref_db,
-            self.config.loudness_norm_enabled,
             self.config.limiter_enabled,
             self.config.log_volume_curve,
         );
@@ -2295,11 +2286,6 @@ impl MainWindow {
             format!("上限基准响度（当前 {} dB）…", self.config.ceiling_ref_db),
         ));
         items.push(MenuItemSpec::Separator);
-        items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_LOUDNESS_NORM,
-            "智能响度均衡（统一拉齐到 ~89 dB）",
-            self.config.loudness_norm_enabled,
-        ));
         items.push(MenuItemSpec::action_checked(
             CMD_PROTECT_LIMITER,
             "防爆耳实时软限幅",
@@ -2437,18 +2423,6 @@ impl MainWindow {
                         }
                     }
                 }
-            }
-            CMD_PROTECT_LOUDNESS_NORM => {
-                self.config.loudness_norm_enabled = !self.config.loudness_norm_enabled;
-                self.sync_audio_protection();
-                self.save_config();
-                self.list_pane.flash_status(if self.config.loudness_norm_enabled {
-                    "已开启智能响度均衡（统一拉齐到 ~89 dB）"
-                } else {
-                    "已关闭智能响度均衡"
-                });
-                self.relayout();
-                self.invalidate();
             }
             CMD_PROTECT_LIMITER => {
                 self.config.limiter_enabled = !self.config.limiter_enabled;
@@ -2908,15 +2882,21 @@ impl MainWindow {
                 return Some(LRESULT(0));
             }
             WM_APP_PLAYBACK_STARTED => {
-                self.on_playback_started();
+                if wparam.0 as u64 == self.player.current_generation() {
+                    self.on_playback_started();
+                }
                 return Some(LRESULT(0));
             }
             WM_APP_PLAYBACK_ENDED => {
-                self.on_playback_ended();
+                if wparam.0 as u64 == self.player.current_generation() {
+                    self.on_playback_ended();
+                }
                 return Some(LRESULT(0));
             }
             WM_APP_PLAYBACK_FAILED => {
-                self.on_playback_failed();
+                if wparam.0 as u64 == self.player.current_generation() {
+                    self.on_playback_failed();
+                }
                 return Some(LRESULT(0));
             }
             WM_APP_AUDIO_DEVICE_CHANGED => {
