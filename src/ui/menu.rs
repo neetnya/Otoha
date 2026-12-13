@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -15,17 +16,24 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    GetAsyncKeyState, SetActiveWindow, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
+    VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA,
-    IDC_ARROW, MSG, SW_SHOW, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+const TIMER_MENU_WATCH: usize = 9101;
 
 use crate::native::win32::{dpi_scale_for_hwnd, get_work_area, to_wide};
 use crate::ui::theme::{
@@ -105,6 +113,50 @@ struct PopupMenuState {
     selected_cmd: Option<u32>,
     in_submenu: bool,
     pending_submenu: Option<(i32, i32, Vec<MenuItemSpec>)>,
+    opened_at: Instant,
+    ever_activated: bool,
+    need_refocus: bool,
+    refocus_attempts: u8,
+}
+
+/// 跨进程可靠将弹出菜单置顶并抢占前台焦点（规避 Windows 前台锁与任务栏 Z-order 遮挡）。
+unsafe fn force_activate_popup(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached = fg != hwnd && fg_tid != 0 && fg_tid != cur_tid
+        && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetActiveWindow(hwnd);
+
+    if attached {
+        let _ = AttachThreadInput(fg_tid, cur_tid, false);
+    }
+}
+
+unsafe fn cursor_outside_window(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    let mut rc = RECT::default();
+    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+        pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom
+    } else {
+        true
+    }
 }
 
 /// 同步弹出纯深色无白边自绘菜单窗口（自动防出屏、支持子菜单与键盘导航），返回用户点击的命令 ID。
@@ -152,6 +204,13 @@ pub fn show_popup_menu(
             y = wa.top + 4;
         }
 
+        // 主窗口隐藏在托盘时，避免以隐藏窗口作为 owner 干扰弹出菜单的 Z-order 与前台激活
+        let effective_owner = if !owner.0.is_null() && IsWindowVisible(owner).as_bool() {
+            owner
+        } else {
+            HWND::default()
+        };
+
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
@@ -161,7 +220,7 @@ pub fn show_popup_menu(
             y,
             width,
             height,
-            owner,
+            effective_owner,
             None,
             hinst,
             None,
@@ -191,6 +250,10 @@ pub fn show_popup_menu(
             selected_cmd: None,
             in_submenu: false,
             pending_submenu: None,
+            opened_at: Instant::now(),
+            ever_activated: false,
+            need_refocus: false,
+            refocus_attempts: 0,
         }));
 
         SetWindowLongPtrW(
@@ -200,8 +263,9 @@ pub fn show_popup_menu(
         );
 
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        force_activate_popup(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
+        let _ = SetTimer(hwnd, TIMER_MENU_WATCH, 80, None);
 
         let mut msg = MSG::default();
         while !state.borrow().done {
@@ -224,6 +288,22 @@ pub fn show_popup_menu(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
 
+            // 若刚弹出瞬间被任务栏/托盘溢出区抢走焦点，退出 wnd_proc 后补救一次置前台
+            let do_refocus = {
+                let mut st = state.borrow_mut();
+                if st.need_refocus && !st.done && !st.in_submenu && st.refocus_attempts < 1 {
+                    st.need_refocus = false;
+                    st.refocus_attempts += 1;
+                    true
+                } else {
+                    st.need_refocus = false;
+                    false
+                }
+            };
+            if do_refocus {
+                force_activate_popup(hwnd);
+            }
+
             // 子菜单延迟到退出 popup_menu_wnd_proc 后无借用时弹出，彻底避免 &mut 重入 UB
             let next_sub = state.borrow_mut().pending_submenu.take();
             if let Some((sx, sy, sub_items)) = next_sub {
@@ -236,13 +316,17 @@ pub fn show_popup_menu(
                     st.done = true;
                 } else {
                     drop(st);
-                    let _ = SetForegroundWindow(hwnd);
+                    force_activate_popup(hwnd);
                 }
             }
         }
 
+        let _ = KillTimer(hwnd, TIMER_MENU_WATCH);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
+        if !owner.0.is_null() {
+            let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
+        }
         let selected = state.borrow().selected_cmd;
         selected
     }
@@ -658,10 +742,43 @@ unsafe extern "system" fn popup_menu_wnd_proc(
             }
                 WM_ACTIVATE => {
                     let active = (wparam.0 & 0xFFFF) as u32;
-                    if active == 0 && !state.in_submenu {
-                        state.done = true;
+                    if active != 0 {
+                        state.ever_activated = true;
+                    } else if !state.in_submenu {
+                        // Win11 托盘溢出区右键关闭面板时可能在弹出首 100ms 内瞬时抢焦，允许补救一次避免菜单一闪而逝
+                        if state.opened_at.elapsed() < Duration::from_millis(120)
+                            && state.refocus_attempts < 1
+                        {
+                            state.need_refocus = true;
+                        } else {
+                            state.done = true;
+                        }
                     }
                     return LRESULT(0);
+                }
+                WM_TIMER => {
+                    if wparam.0 == TIMER_MENU_WATCH && !state.in_submenu {
+                        let fg = GetForegroundWindow();
+                        if fg != hwnd {
+                            if state.opened_at.elapsed() < Duration::from_millis(200)
+                                && state.refocus_attempts < 1
+                            {
+                                state.need_refocus = true;
+                            } else if state.ever_activated {
+                                state.done = true;
+                            } else {
+                                // 极端情况下始终未能获得前台焦点：用户点击菜单外部时自动收起，绝不永久卡死内层模态循环
+                                let ldown = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                                let rdown = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                                if (ldown || rdown) && cursor_outside_window(hwnd) {
+                                    state.done = true;
+                                }
+                            }
+                        } else {
+                            state.ever_activated = true;
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 _ => {}
             }

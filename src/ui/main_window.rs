@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP,
     WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -750,7 +751,23 @@ impl MainWindow {
     }
 
     fn defer(&mut self, action: DeferredAction) {
+        // 避免托盘右键连点时在队列中堆积重复的 OpenTrayMenu
+        if matches!(action, DeferredAction::OpenTrayMenu)
+            && self
+                .deferred_actions
+                .iter()
+                .any(|a| matches!(a, DeferredAction::OpenTrayMenu))
+        {
+            return;
+        }
         self.deferred_actions.push_back(action);
+        // 主动投递 WM_NULL 队列消息，确保即使 defer 由非排队 Sent Message（如跨进程托盘回调）
+        // 在 GetMessageW 内部触发、且停止播放时无 WM_TIMER 兜底，也能立刻唤醒主循环消费队列
+        if !self.destroyed && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn apply_new_group(&mut self, name: &str) {
