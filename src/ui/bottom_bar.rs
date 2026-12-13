@@ -63,6 +63,7 @@ pub struct BottomBar {
     drag_volume: f32,
 
     // 布局缓存（供绘制与命中测试共用）
+    time_w_cached: f32,
     rect_progress: RectF,
     rect_time: RectF,
     rect_left: RectF,
@@ -98,6 +99,7 @@ impl BottomBar {
             drag: DragMode::None,
             drag_ratio: 0.0,
             drag_volume: 0.8,
+            time_w_cached: 64.0,
             rect_progress: RectF::default(),
             rect_time: RectF::default(),
             rect_left: RectF::default(),
@@ -161,6 +163,40 @@ impl BottomBar {
         if !has_track && self.drag == DragMode::Progress {
             self.drag = DragMode::None;
         }
+        if self.bounds.w > 0.0 && (self.time_width_needed() - self.time_w_cached).abs() > 0.5 {
+            self.layout_progress_row();
+        }
+    }
+
+    /// 按当前时长量级动态匹配时间标签宽度，避免常规曲目下进度条与时间之间出现大片多余空白。
+    fn time_width_needed(&self) -> f32 {
+        let max_sec = self.duration.max(self.position);
+        if max_sec >= 3600.0 {
+            100.0
+        } else if max_sec >= 600.0 {
+            76.0
+        } else {
+            64.0
+        }
+    }
+
+    fn layout_progress_row(&mut self) {
+        let time_w = self.time_width_needed();
+        self.time_w_cached = time_w;
+        self.rect_time = RectF::new(
+            (self.bounds.right() - time_w - 16.0).max(self.bounds.x),
+            self.bounds.y,
+            time_w,
+            PROGRESS_ROW_HEIGHT,
+        );
+        let prog_x = self.bounds.x + 16.0;
+        let prog_w = (self.rect_time.x - prog_x - 10.0).max(0.0);
+        self.rect_progress = RectF::new(prog_x, self.bounds.y, prog_w, PROGRESS_ROW_HEIGHT);
+    }
+
+    fn progress_ratio_for_x(&self, x: f32) -> f64 {
+        let usable = self.rect_progress.w.max(1.0);
+        ((x - self.rect_progress.x) / usable).clamp(0.0, 1.0) as f64
     }
 
     pub fn set_track(&mut self, track: Option<&Track>) {
@@ -200,19 +236,7 @@ impl BottomBar {
         self.bounds = bounds;
 
         // 顶部进度条行（14 DIP）
-        let time_w = 104.0;
-        self.rect_time = RectF::new(
-            (bounds.right() - time_w - 14.0).max(bounds.x),
-            bounds.y,
-            time_w,
-            PROGRESS_ROW_HEIGHT,
-        );
-        self.rect_progress = RectF::new(
-            bounds.x,
-            bounds.y,
-            (self.rect_time.x - bounds.x - 8.0).max(0.0),
-            PROGRESS_ROW_HEIGHT,
-        );
+        self.layout_progress_row();
 
         // 下方控制行（1* / Auto / 1*，确保播放按钮永远正居中）
         let ctrl_y = bounds.y + PROGRESS_ROW_HEIGHT + 4.0;
@@ -260,8 +284,8 @@ impl BottomBar {
         );
 
         // 1) 进度条
-        let track_x = self.rect_progress.x + 16.0;
-        let usable = (self.rect_progress.w - 32.0).max(0.0);
+        let track_x = self.rect_progress.x;
+        let usable = self.rect_progress.w.max(0.0);
         let track_y = self.rect_progress.y + (self.rect_progress.h - 3.0) * 0.5;
         let track_color = if self.has_track {
             COLOR_RAISED
@@ -515,8 +539,7 @@ impl BottomBar {
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> (bool, Option<BottomBarAction>) {
         if self.drag == DragMode::Progress {
-            let usable = (self.rect_progress.w - 32.0).max(1.0);
-            self.drag_ratio = ((x - (self.rect_progress.x + 16.0)) / usable).clamp(0.0, 1.0) as f64;
+            self.drag_ratio = self.progress_ratio_for_x(x);
             return (true, None);
         }
         if self.drag == DragMode::Volume {
@@ -556,9 +579,7 @@ impl BottomBar {
         match target {
             HoverTarget::Progress if self.has_track && self.duration > 0.0 => {
                 self.drag = DragMode::Progress;
-                let usable = (self.rect_progress.w - 32.0).max(1.0);
-                self.drag_ratio =
-                    ((x - (self.rect_progress.x + 16.0)) / usable).clamp(0.0, 1.0) as f64;
+                self.drag_ratio = self.progress_ratio_for_x(x);
                 (true, None)
             }
             HoverTarget::Volume => {
@@ -576,8 +597,7 @@ impl BottomBar {
         if self.drag == DragMode::Progress {
             self.drag = DragMode::None;
             self.pressed = HoverTarget::None;
-            let usable = (self.rect_progress.w - 32.0).max(1.0);
-            let ratio = ((x - (self.rect_progress.x + 16.0)) / usable).clamp(0.0, 1.0) as f64;
+            let ratio = self.progress_ratio_for_x(x);
             if self.duration > 0.0 {
                 return Some(BottomBarAction::Seek(ratio * self.duration));
             }
@@ -626,7 +646,12 @@ impl BottomBar {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> HoverTarget {
-        if self.rect_progress.contains(x, y) {
+        if self.rect_progress.w > 0.0
+            && x >= self.rect_progress.x - 5.0
+            && x <= self.rect_progress.right() + 5.0
+            && y >= self.rect_progress.y
+            && y <= self.rect_progress.bottom()
+        {
             HoverTarget::Progress
         } else if self.rect_btn_play.contains(x, y) {
             HoverTarget::Play

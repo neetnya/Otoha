@@ -163,7 +163,7 @@ enum DeferredAction {
         selected_paths: Vec<String>,
     },
     OpenAudioProtectionMenu(i32, i32),
-    OpenTrayMenu,
+    OpenTrayMenu(i32, i32),
     OpenDesktopLyricsMenu,
     ImportFiles,
     ImportFolder,
@@ -220,6 +220,8 @@ pub struct MainWindow {
     pending_lyrics: Arc<Mutex<Option<LyricsLoadResult>>>,
     pending_imports: Arc<Mutex<Vec<ImportResult>>>,
     deferred_actions: VecDeque<DeferredAction>,
+    tray_menu_open: bool,
+    last_tray_menu_closed: Option<Instant>,
     destroyed: bool,
 
     // 窗口交互状态
@@ -371,6 +373,8 @@ impl MainWindow {
                 pending_lyrics: Arc::new(Mutex::new(None)),
                 pending_imports: Arc::new(Mutex::new(Vec::new())),
                 deferred_actions: VecDeque::new(),
+                tray_menu_open: false,
+                last_tray_menu_closed: None,
                 destroyed: false,
                 client_w_dip: init_w as f32 / dpi_scale,
                 client_h_dip: init_h as f32 / dpi_scale,
@@ -751,12 +755,13 @@ impl MainWindow {
     }
 
     fn defer(&mut self, action: DeferredAction) {
-        // 避免托盘右键连点时在队列中堆积重复的 OpenTrayMenu
-        if matches!(action, DeferredAction::OpenTrayMenu)
-            && self
-                .deferred_actions
-                .iter()
-                .any(|a| matches!(a, DeferredAction::OpenTrayMenu))
+        // 托盘菜单打开期间或队列中已有 OpenTrayMenu 时直接丢弃，避免连点右键后菜单滞后弹到主窗口上
+        if matches!(action, DeferredAction::OpenTrayMenu(_, _))
+            && (self.tray_menu_open
+                || self
+                    .deferred_actions
+                    .iter()
+                    .any(|a| matches!(a, DeferredAction::OpenTrayMenu(_, _))))
         {
             return;
         }
@@ -2449,7 +2454,15 @@ impl MainWindow {
                 if ev == WM_LBUTTONUP {
                     self.defer(DeferredAction::BringToFront);
                 } else if ev == WM_RBUTTONUP {
-                    self.defer(DeferredAction::OpenTrayMenu);
+                    let just_closed = self
+                        .last_tray_menu_closed
+                        .map(|t| t.elapsed() < Duration::from_millis(180))
+                        .unwrap_or(false);
+                    if !self.tray_menu_open && !just_closed {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        self.defer(DeferredAction::OpenTrayMenu(pt.x, pt.y));
+                    }
                 }
                 return Some(LRESULT(0));
             }
@@ -2900,9 +2913,12 @@ fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
             DeferredAction::OpenAudioProtectionMenu(sx, sy) => {
                 run_audio_protection_menu_deferred(app, sx, sy);
             }
-            DeferredAction::OpenTrayMenu => {
+            DeferredAction::OpenTrayMenu(sx, sy) => {
                 let (hwnd, locked, items) = {
-                    let a = app.borrow();
+                    let mut a = app.borrow_mut();
+                    a.tray_menu_open = true;
+                    a.deferred_actions
+                        .retain(|act| !matches!(act, DeferredAction::OpenTrayMenu(_, _)));
                     let locked = a
                         .desktop_lyrics
                         .as_ref()
@@ -2916,11 +2932,18 @@ fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
                     );
                     (a.hwnd, locked, items)
                 };
-                let mut pt = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
+                let selected_cmd = menu::show_popup_menu(hwnd, sx, sy, &items);
+                {
+                    let mut a = app.borrow_mut();
+                    a.tray_menu_open = false;
+                    a.last_tray_menu_closed = Some(Instant::now());
+                    a.deferred_actions
+                        .retain(|act| !matches!(act, DeferredAction::OpenTrayMenu(_, _)));
+                    if a.destroyed {
+                        return;
+                    }
                 }
-                if let Some(cmd) = menu::show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                if let Some(cmd) = selected_cmd {
                     let mut follow_up: Option<DeferredAction> = None;
                     {
                         let mut a = app.borrow_mut();
