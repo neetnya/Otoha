@@ -52,11 +52,11 @@ impl TrayIcon {
             last_tooltip: String::new(),
             taskbar_created_msg,
         };
-        tray.add_icon(false, "Otoha · 音羽");
+        tray.register_icon(false, "Otoha · 音羽");
         tray
     }
 
-    fn add_icon(&mut self, playing: bool, tooltip: &str) {
+    fn build_full_nid(&self, playing: bool, tooltip: &str) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.owner_hwnd,
@@ -71,21 +71,58 @@ impl TrayIcon {
             ..Default::default()
         };
         write_tooltip(&mut data.szTip, tooltip);
-        unsafe {
-            if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-                self.added = true;
-                self.last_playing = Some(playing);
-                self.last_tooltip = tooltip.to_string();
-            }
-        }
+        data
     }
 
-    /// Explorer 重启后自动重建托盘图标。
+    /// 幂等注册托盘图标：包含完整回调消息标志，并在 Explorer 短暂繁忙或旧图标残留时自动重试/接管。
+    fn register_icon(&mut self, playing: bool, tooltip: &str) -> bool {
+        let data = self.build_full_nid(playing, tooltip);
+        unsafe {
+            for attempt in 0..3 {
+                if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+                    || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+                {
+                    self.added = true;
+                    self.last_playing = Some(playing);
+                    self.last_tooltip = tooltip.to_string();
+                    return true;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+        }
+        false
+    }
+
+    /// 确保托盘图标已在通知区域注册（用于最小化到托盘前兜底）。
+    pub fn ensure_added(&mut self, playing: bool) -> bool {
+        if self.added {
+            return true;
+        }
+        let tip = if self.last_tooltip.is_empty() {
+            "Otoha · 音羽".to_string()
+        } else {
+            self.last_tooltip.clone()
+        };
+        self.register_icon(playing, &tip)
+    }
+
+    /// Explorer 重启后自动重建托盘图标（先清理可能残留的旧项再幂等重建）。
     pub fn restore(&mut self, playing: bool, tooltip: &str) {
+        let del = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.owner_hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &del);
+        }
         self.added = false;
         self.last_playing = None;
         self.last_tooltip.clear();
-        self.add_icon(playing, tooltip);
+        self.register_icon(playing, tooltip);
     }
 
     pub fn update_state(
@@ -116,6 +153,11 @@ impl TrayIcon {
             return;
         }
 
+        if !self.added {
+            self.register_icon(playing, &tooltip);
+            return;
+        }
+
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.owner_hwnd,
@@ -130,11 +172,13 @@ impl TrayIcon {
         };
         write_tooltip(&mut data.szTip, &tooltip);
         unsafe {
-            let op = if self.added { NIM_MODIFY } else { NIM_ADD };
-            if Shell_NotifyIconW(op, &data).as_bool() {
-                self.added = true;
+            if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
                 self.last_playing = Some(playing);
                 self.last_tooltip = tooltip;
+            } else {
+                // Explorer 可能刚重启导致旧句柄失效，完整重新注册（含 NIF_MESSAGE）
+                self.added = false;
+                self.register_icon(playing, &tooltip);
             }
         }
     }

@@ -172,6 +172,11 @@ enum DeferredAction {
     CleanInvalidFiles,
     DeleteTrackFiles(Vec<String>),
     ShowInfo(String, String),
+    BringToFront,
+    ToggleMaximize,
+    RestoreWindow,
+    HideToTray,
+    ExitApplication,
 }
 
 pub struct MainWindow {
@@ -1897,13 +1902,20 @@ impl MainWindow {
             .update_state(playing, track_name.as_deref(), mk_ok, mk_detail);
     }
 
-    fn exit_application(&mut self) {
+    /// 退出前保存状态与配置；绝不在持有 `RefCell` 借用时同步调用 `DestroyWindow`，
+    /// 否则 `WM_DESTROY` 重入 `main_wnd_proc` 会因 `try_borrow_mut()` 失败而被吞掉导致 `PostQuitMessage(0)` 未执行。
+    fn prepare_exit(&mut self) -> HWND {
         self.really_exit = true;
         self.save_window_placement();
         self.save_config();
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
+        self.hwnd
+    }
+
+    fn prepare_hide_to_tray(&mut self) -> (HWND, bool) {
+        self.save_window_placement();
+        let tray_ok = self.tray.ensure_added(self.player.is_playing());
+        self.save_config();
+        (self.hwnd, tray_ok)
     }
 
     // ------------------------------------------------------------------
@@ -2275,18 +2287,11 @@ impl MainWindow {
                                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
                             }
                             CaptionBtn::Maximize => {
-                                let cmd = if self.is_maximized() {
-                                    SW_RESTORE
-                                } else {
-                                    SW_MAXIMIZE
-                                };
-                                let _ = ShowWindow(self.hwnd, cmd);
+                                self.defer(DeferredAction::ToggleMaximize);
                             }
                             CaptionBtn::Close => {
-                                // 点关闭最小化到托盘继续播放（隐藏前保存正常窗口几何）
-                                self.save_window_placement();
-                                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                                self.save_config();
+                                // 点关闭最小化到托盘继续播放（延迟到释放 RefCell 借用后再隐藏/最小化）
+                                self.defer(DeferredAction::HideToTray);
                             }
                             CaptionBtn::None => {}
                         }
@@ -2425,7 +2430,7 @@ impl MainWindow {
             WM_APP_TRAY_CALLBACK => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP {
-                    bring_to_front(self.hwnd);
+                    self.defer(DeferredAction::BringToFront);
                 } else if ev == WM_RBUTTONUP {
                     self.defer(DeferredAction::OpenTrayMenu);
                 }
@@ -2481,10 +2486,10 @@ impl MainWindow {
                     .unwrap_or_default();
                 for ev in events {
                     match ev {
-                        SingleInstanceEvent::Activate => bring_to_front(self.hwnd),
+                        SingleInstanceEvent::Activate => self.defer(DeferredAction::BringToFront),
                         SingleInstanceEvent::OpenFiles(files) => {
                             self.open_external_files(&files);
-                            bring_to_front(self.hwnd);
+                            self.defer(DeferredAction::BringToFront);
                         }
                     }
                 }
@@ -2492,9 +2497,7 @@ impl MainWindow {
             }
             WM_CLOSE => {
                 if !self.really_exit {
-                    self.save_window_placement();
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                    self.save_config();
+                    self.defer(DeferredAction::HideToTray);
                     return Some(LRESULT(0));
                 }
             }
@@ -2602,7 +2605,7 @@ impl MainWindow {
                 return true;
             }
             if self.is_maximized() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                self.defer(DeferredAction::RestoreWindow);
                 return true;
             }
         }
@@ -2901,28 +2904,34 @@ fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
                     let _ = GetCursorPos(&mut pt);
                 }
                 if let Some(cmd) = menu::show_popup_menu(hwnd, pt.x, pt.y, &items) {
-                    let mut a = app.borrow_mut();
-                    if a.destroyed {
-                        return;
-                    }
-                    match cmd {
-                        TRAY_CMD_SHOW => bring_to_front(a.hwnd),
-                        TRAY_CMD_PLAY_PAUSE => a.toggle_play_pause(),
-                        TRAY_CMD_PREV => a.play_previous(),
-                        TRAY_CMD_NEXT => a.play_next(true),
-                        TRAY_CMD_MODE => a.cycle_mode(),
-                        TRAY_CMD_DESKTOP_LYRICS => a.toggle_desktop_lyrics(),
-                        TRAY_CMD_LOCK_LYRICS => {
-                            let next_lock = !locked;
-                            a.config.desktop_lyrics_locked = next_lock;
-                            if let Some(ref mut dl) = a.desktop_lyrics {
-                                dl.set_locked(next_lock, false);
-                            }
-                            a.save_config();
-                            a.update_tray_state();
+                    let mut follow_up: Option<DeferredAction> = None;
+                    {
+                        let mut a = app.borrow_mut();
+                        if a.destroyed {
+                            return;
                         }
-                        TRAY_CMD_EXIT => a.exit_application(),
-                        _ => {}
+                        match cmd {
+                            TRAY_CMD_SHOW => follow_up = Some(DeferredAction::BringToFront),
+                            TRAY_CMD_PLAY_PAUSE => a.toggle_play_pause(),
+                            TRAY_CMD_PREV => a.play_previous(),
+                            TRAY_CMD_NEXT => a.play_next(true),
+                            TRAY_CMD_MODE => a.cycle_mode(),
+                            TRAY_CMD_DESKTOP_LYRICS => a.toggle_desktop_lyrics(),
+                            TRAY_CMD_LOCK_LYRICS => {
+                                let next_lock = !locked;
+                                a.config.desktop_lyrics_locked = next_lock;
+                                if let Some(ref mut dl) = a.desktop_lyrics {
+                                    dl.set_locked(next_lock, false);
+                                }
+                                a.save_config();
+                                a.update_tray_state();
+                            }
+                            TRAY_CMD_EXIT => follow_up = Some(DeferredAction::ExitApplication),
+                            _ => {}
+                        }
+                    }
+                    if let Some(next_act) = follow_up {
+                        app.borrow_mut().defer(next_act);
                     }
                 }
             }
@@ -3219,6 +3228,58 @@ fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
                 let hwnd = app.borrow().hwnd;
                 dialogs::show_info(hwnd, &title, &msg);
             }
+            DeferredAction::BringToFront => {
+                let hwnd = app.borrow().hwnd;
+                bring_to_front(hwnd);
+            }
+            DeferredAction::ToggleMaximize => {
+                let (hwnd, cmd) = {
+                    let a = app.borrow();
+                    (
+                        a.hwnd,
+                        if a.is_maximized() {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        },
+                    )
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd, cmd);
+                }
+            }
+            DeferredAction::RestoreWindow => {
+                let hwnd = app.borrow().hwnd;
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+            }
+            DeferredAction::HideToTray => {
+                let (hwnd, tray_ok) = {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    a.prepare_hide_to_tray()
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd, if tray_ok { SW_HIDE } else { SW_MINIMIZE });
+                }
+            }
+            DeferredAction::ExitApplication => {
+                let hwnd = {
+                    let mut a = app.borrow_mut();
+                    if a.destroyed {
+                        return;
+                    }
+                    a.prepare_exit()
+                };
+                // 必须在释放 RefCell<MainWindow> 借用后同步销毁窗口，确保 WM_DESTROY 正常执行清理与 PostQuitMessage(0)
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return;
+            }
         }
     }
 }
@@ -3500,6 +3561,10 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(res) = app.handle_msg(msg, wparam, lparam) {
                 return res;
             }
+        } else if msg == WM_DESTROY {
+            // 极端异常重入兜底：确保退出消息绝不会被静默吞掉
+            PostQuitMessage(0);
+            return LRESULT(0);
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
