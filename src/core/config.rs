@@ -155,8 +155,6 @@ pub struct Config {
 
     // ---- 护耳 / 音量上限 ----
     #[serde(default = "default_true")]
-    pub limiter_enabled: bool,
-    #[serde(default = "default_true")]
     pub log_volume_curve: bool,
     /// 未配置过的新音频设备的默认 Windows 音量上限（1~100，默认 15%，超过后由软件反向抵消）。
     #[serde(default = "default_safe_ceiling")]
@@ -222,7 +220,6 @@ impl Default for Config {
             volume_percent: 80,
             muted: false,
             play_mode: 0,
-            limiter_enabled: true,
             log_volume_curve: true,
             default_new_device_ceiling: 15,
             ceiling_ref_db: 90,

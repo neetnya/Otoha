@@ -7,7 +7,7 @@
 - **窗口与系统集成**：原生 Win32（无边框 `WM_NCCALCSIZE` / `WM_NCHITTEST` / `WM_GETMINMAXINFO`、纯 Win32 `Shell_NotifyIconW` 托盘 + `TaskbarCreated` 恢复、全局媒体键 `RegisterHotKey`、命名互斥体 + 命名管道单实例、`IFileOpenDialog` 现代文件/文件夹选择器、`SHFileOperationW` 回收站删除）
 - **图形与文本渲染**：Direct2D + DirectWrite（ClearType 清晰中文渲染、PerMonitorV2 高分屏适配、21 枚矢量 SVG 路径图标、O(可见行) 虚拟化列表、原生深色 Win32 `EDIT` 搜索框支持完整中文 IME）
 - **桌面歌词**：`UpdateLayeredWindow` 每像素透明分层置顶窗口 + 自定义 COM `IDWriteTextRenderer` 矢量字形轮廓描边（白字黑描边）+ `WS_EX_TRANSPARENT` 鼠标穿透 + 60fps 跑马灯
-- **音频引擎**：纯 Rust **Symphonia** 全格式解码（MP3 / FLAC / WAV / AAC / ALAC / OGG / AIFF 等）+ 线性重采样/多声道下混 + 独立无 GC 音频线程驱动原生 **WASAPI** 共享模式事件回调输出
+- **音频引擎**：纯 Rust **Symphonia** 全格式解码（MP3 / FLAC / WAV / AAC / ALAC / OGG / AIFF 等）+ 原生 **WASAPI** 高精度 SRC（`AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`）与 16-tap Blackman-Sinc 抗混叠兜底重采样 + 归一化多声道下混 + 独立无 GC 高优先级音频线程事件回调输出
 
 ## 目录结构
 

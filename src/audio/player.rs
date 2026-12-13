@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::audio::decoder::AudioDecoder;
@@ -77,8 +80,6 @@ struct SharedState {
     win_vol_min_db_bits: AtomicU32,
     win_vol_max_db_bits: AtomicU32,
     win_comp_db_bits: AtomicU32,       // 当前生效的稳态反向抵消衰减 dB (<= 0.0)
-    win_peak_limit_db_bits: AtomicU32, // 软限幅器峰值天花板 dB (<= 0.0)
-    limiter_enabled: AtomicBool,
     log_volume_curve: AtomicBool,
     track_rms_db_bits: AtomicU32, // f32::NAN 表示尚未扫描
 
@@ -111,8 +112,6 @@ impl SharedState {
             win_vol_min_db_bits: AtomicU32::new((-65.25f32).to_bits()),
             win_vol_max_db_bits: AtomicU32::new(0.0f32.to_bits()),
             win_comp_db_bits: AtomicU32::new(0.0f32.to_bits()),
-            win_peak_limit_db_bits: AtomicU32::new(0.0f32.to_bits()),
-            limiter_enabled: AtomicBool::new(true),
             log_volume_curve: AtomicBool::new(true),
             track_rms_db_bits: AtomicU32::new(f32::NAN.to_bits()),
             device_ceilings: Mutex::new(HashMap::new()),
@@ -140,17 +139,10 @@ impl SharedState {
 
     fn dsp_params(&self) -> DspParams {
         let comp = f32::from_bits(self.win_comp_db_bits.load(Ordering::Relaxed));
-        let peak_lim = f32::from_bits(self.win_peak_limit_db_bits.load(Ordering::Relaxed));
         DspParams {
             volume: f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
             muted: self.muted.load(Ordering::Relaxed),
             win_compensation_db: if comp.is_finite() { comp.min(0.0) } else { 0.0 },
-            win_peak_limit_db: if peak_lim.is_finite() {
-                peak_lim.min(0.0)
-            } else {
-                0.0
-            },
-            limiter_enabled: self.limiter_enabled.load(Ordering::Relaxed),
             log_volume_curve: self.log_volume_curve.load(Ordering::Relaxed),
         }
     }
@@ -174,8 +166,6 @@ impl SharedState {
                 self.win_comp_db_bits
                     .swap(0.0f32.to_bits(), Ordering::Relaxed),
             );
-            self.win_peak_limit_db_bits
-                .store(0.0f32.to_bits(), Ordering::Relaxed);
             return old < -0.25;
         }
         let win_db = f32::from_bits(self.win_vol_db_bits.load(Ordering::Relaxed));
@@ -192,7 +182,7 @@ impl SharedState {
         }
 
         let track_rms_db = self.current_track_rms_db();
-        let (comp_db, peak_limit_db) = dsp::compute_windows_compensation_db(
+        let comp_db = dsp::compute_windows_compensation_db(
             ceiling_pct,
             ceiling_ref_db,
             if exact_db.is_finite() {
@@ -205,8 +195,6 @@ impl SharedState {
             max_db,
             track_rms_db,
         );
-        self.win_peak_limit_db_bits
-            .store(peak_limit_db.to_bits(), Ordering::Relaxed);
         let old = f32::from_bits(
             self.win_comp_db_bits
                 .swap(comp_db.to_bits(), Ordering::Relaxed),
@@ -366,7 +354,6 @@ impl Player {
         device_ceiling_dbs: HashMap<String, f32>,
         default_new_device_ceiling: i32,
         ceiling_ref_db: i32,
-        limiter_enabled: bool,
         log_volume_curve: bool,
     ) {
         let def_c = default_new_device_ceiling.clamp(1, 100);
@@ -376,9 +363,6 @@ impl Player {
         self.shared
             .ceiling_ref_db
             .store(ceiling_ref_db.clamp(60, 110), Ordering::SeqCst);
-        self.shared
-            .limiter_enabled
-            .store(limiter_enabled, Ordering::Relaxed);
         self.shared
             .log_volume_curve
             .store(log_volume_curve, Ordering::Relaxed);
@@ -607,9 +591,10 @@ fn try_reopen_output(
     monitor: &mut DeviceMonitor,
     shared: &SharedState,
     output: &mut Option<WasapiOut>,
+    preferred_sr: Option<u32>,
 ) -> bool {
     *output = None;
-    match monitor.open_default_output() {
+    match monitor.open_default_output(preferred_sr) {
         Ok(mut new_out) => {
             shared.apply_device(new_out.device.clone());
             if let Some(vol) = new_out.read_windows_volume() {
@@ -632,6 +617,7 @@ fn try_reopen_output(
 fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     let mut monitor = DeviceMonitor::new();
@@ -737,7 +723,8 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
                     .unwrap_or(true);
                 if device_changed {
                     log::info(&format!("播放中检测到音频设备热切换: {}", dev.name));
-                    if !try_reopen_output(&mut monitor, &shared, &mut output) {
+                    let pref_sr = decoder.as_mut().map(|d| d.sample_rate());
+                    if !try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
                         playing = false;
                         shared.is_playing.store(false, Ordering::Relaxed);
                         shared.is_paused.store(true, Ordering::Relaxed);
@@ -761,7 +748,8 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
             Ok(a) => a,
             Err(e) => {
                 log::warn(&format!("音频设备中断，尝试热重建输出: {e}"));
-                if try_reopen_output(&mut monitor, &shared, &mut output) {
+                let pref_sr = Some(dec.sample_rate());
+                if try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
                     continue;
                 }
                 playing = false;
@@ -813,7 +801,8 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
                 out.write_f32_frames(&sample_scratch[..needed_samples], read_frames as u32)
             {
                 log::warn(&format!("写入 WASAPI 缓冲失败，尝试热重建: {e}"));
-                if try_reopen_output(&mut monitor, &shared, &mut output) {
+                let pref_sr = Some(dec.sample_rate());
+                if try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
                     continue;
                 }
                 playing = false;
@@ -828,8 +817,8 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
         }
 
         if dec.is_eof() {
-            // 等待约 35ms 让最后 25ms 共享缓冲排空，同时若收到新命令则立即打断
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(35)) {
+            // 等待约 45ms 让最后 35ms 共享缓冲排空，同时若收到新命令则立即打断
+            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(45)) {
                 if !handle_command(
                     cmd,
                     &mut monitor,
@@ -921,7 +910,8 @@ fn handle_command(
                     }
                 }
                 if output.is_none() {
-                    match monitor.open_default_output() {
+                    let pref_sr = decoder.as_mut().map(|d| d.sample_rate());
+                    match monitor.open_default_output(pref_sr) {
                         Ok(o) => {
                             let mut notify = shared.apply_device(o.device.clone());
                             if let Some(vol) = o.read_windows_volume() {
@@ -1079,11 +1069,12 @@ fn open_track(
         }
     }
 
-    // 切歌前确认默认设备是否变更
+    // 切歌前确认默认设备与曲目原始采样率是否变更（采样率不同时重建 WASAPI 流，由 Windows 高质量 SRC 接管）
+    let track_sr = dec.sample_rate();
     if let Some(dev) = monitor.default_device_info() {
         if output
             .as_ref()
-            .map(|o| o.device.id != dev.id)
+            .map(|o| o.device.id != dev.id || o.requested_sample_rate != Some(track_sr))
             .unwrap_or(false)
         {
             *output = None;
@@ -1091,7 +1082,7 @@ fn open_track(
     }
 
     if output.is_none() {
-        match monitor.open_default_output() {
+        match monitor.open_default_output(Some(track_sr)) {
             Ok(o) => {
                 let mut notify = shared.apply_device(o.device.clone());
                 if let Some(vol) = o.read_windows_volume() {

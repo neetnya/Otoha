@@ -4,9 +4,13 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
 };
-use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+use windows::Win32::Media::KernelStreaming::{
+    SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE,
+};
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
@@ -92,11 +96,14 @@ impl DeviceMonitor {
         }
     }
 
-    pub fn open_default_output(&mut self) -> Result<WasapiOut, String> {
+    pub fn open_default_output(
+        &mut self,
+        preferred_sample_rate: Option<u32>,
+    ) -> Result<WasapiOut, String> {
         let enumerator = self
             .ensure_enumerator()
             .ok_or_else(|| "创建音频设备枚举器失败".to_string())?;
-        WasapiOut::open_with_enumerator(enumerator)
+        WasapiOut::open_with_enumerator(enumerator, preferred_sample_rate)
     }
 }
 
@@ -110,6 +117,7 @@ pub struct WasapiOut {
     event_handle: OwnedEventHandle,
     pub device: AudioDeviceInfo,
     pub sample_rate: u32,
+    pub requested_sample_rate: Option<u32>,
     pub channels: usize,
     pub buffer_frames: u32,
     is_float: bool,
@@ -118,7 +126,10 @@ pub struct WasapiOut {
 }
 
 impl WasapiOut {
-    fn open_with_enumerator(enumerator: &IMMDeviceEnumerator) -> Result<Self, String> {
+    fn open_with_enumerator(
+        enumerator: &IMMDeviceEnumerator,
+        preferred_sample_rate: Option<u32>,
+    ) -> Result<Self, String> {
         unsafe {
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
@@ -140,50 +151,82 @@ impl WasapiOut {
                 })
                 .unwrap_or((-65.25, 0.0));
 
-            let audio_client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("激活 WASAPI AudioClient 失败: {e}"))?;
+            // 35ms 低延迟缓冲周期（单位 100ns），兼顾系统音量快速反向补偿与抗抖动稳定性
+            let buffer_duration_hns: i64 = 350_000;
 
-            let mix_ptr = audio_client
-                .GetMixFormat()
-                .map_err(|e| format!("获取 WASAPI 混音格式失败: {e}"))?;
-
-            let wf = *mix_ptr;
-            let sample_rate = wf.nSamplesPerSec;
-            let channels = wf.nChannels as usize;
-            let bits_per_sample = wf.wBitsPerSample;
-
-            let is_float = if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 {
-                true
-            } else if wf.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE {
-                let ext = *(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-                let sub = ext.SubFormat;
-                sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-            } else {
-                false
-            };
-
-            if !(is_float && bits_per_sample == 32)
-                && !matches!(bits_per_sample, 16 | 24 | 32)
-            {
-                CoTaskMemFree(Some(mix_ptr as *const _));
-                return Err(format!(
-                    "不支持的 WASAPI 混音格式: float={is_float}, bits={bits_per_sample}"
-                ));
+            // 优先使用曲目原始采样率 + 32-bit IEEE Float 立体声，并交由 Windows 音频引擎高精度多相 SRC 重采样
+            let mut initialized_client: Option<(IAudioClient, u32, usize, bool, u16)> = None;
+            if let Some(req_sr) = preferred_sample_rate.filter(|&r| (8_000..=384_000).contains(&r)) {
+                if let Ok(ac) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                    let wf_ext = build_stereo_f32_extensible(req_sr);
+                    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    if ac
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            flags,
+                            buffer_duration_hns,
+                            0,
+                            &wf_ext.Format,
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        initialized_client = Some((ac, req_sr, 2, true, 32));
+                    }
+                }
             }
 
-            // 25ms 低延迟缓冲周期（单位 100ns），保证拖动 Windows 系统音量时极速反向补偿无爆冲
-            let buffer_duration_hns: i64 = 250_000;
-            let init_res = audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                buffer_duration_hns,
-                0,
-                mix_ptr,
-                None,
-            );
-            CoTaskMemFree(Some(mix_ptr as *const _));
-            init_res.map_err(|e| format!("初始化 WASAPI 共享模式失败: {e}"))?;
+            // 回退：使用设备默认 GetMixFormat() 共享模式初始化（由解码器端高质量窗化 Sinc 重采样兜底）
+            let (audio_client, sample_rate, channels, is_float, bits_per_sample) =
+                if let Some(v) = initialized_client {
+                    v
+                } else {
+                    let ac: IAudioClient = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|e| format!("激活 WASAPI AudioClient 失败: {e}"))?;
+
+                    let mix_ptr = ac
+                        .GetMixFormat()
+                        .map_err(|e| format!("获取 WASAPI 混音格式失败: {e}"))?;
+
+                    let wf = *mix_ptr;
+                    let sample_rate = wf.nSamplesPerSec;
+                    let channels = wf.nChannels as usize;
+                    let bits_per_sample = wf.wBitsPerSample;
+
+                    let is_float = if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 {
+                        true
+                    } else if wf.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE {
+                        let ext = *(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                        let sub = ext.SubFormat;
+                        sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                    } else {
+                        false
+                    };
+
+                    if !(is_float && bits_per_sample == 32)
+                        && !matches!(bits_per_sample, 16 | 24 | 32)
+                    {
+                        CoTaskMemFree(Some(mix_ptr as *const _));
+                        return Err(format!(
+                            "不支持的 WASAPI 混音格式: float={is_float}, bits={bits_per_sample}"
+                        ));
+                    }
+
+                    let init_res = ac.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        buffer_duration_hns,
+                        0,
+                        mix_ptr,
+                        None,
+                    );
+                    CoTaskMemFree(Some(mix_ptr as *const _));
+                    init_res.map_err(|e| format!("初始化 WASAPI 共享模式失败: {e}"))?;
+                    (ac, sample_rate, channels, is_float, bits_per_sample)
+                };
 
             let raw_event = CreateEventW(None, false, false, None)
                 .map_err(|e| format!("创建音频事件句柄失败: {e}"))?;
@@ -210,6 +253,7 @@ impl WasapiOut {
                 event_handle,
                 device: device_info,
                 sample_rate,
+                requested_sample_rate: preferred_sample_rate,
                 channels,
                 buffer_frames,
                 is_float,
@@ -443,6 +487,29 @@ pub fn has_output_device() -> bool {
             .GetState()
             .map(|st| st == DEVICE_STATE_ACTIVE)
             .unwrap_or(false)
+    }
+}
+
+fn build_stereo_f32_extensible(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 32;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+            nChannels: channels,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate.saturating_mul(block_align as u32),
+            nBlockAlign: block_align,
+            wBitsPerSample: bits_per_sample,
+            cbSize: (std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
+                - std::mem::size_of::<WAVEFORMATEX>()) as u16,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: bits_per_sample,
+        },
+        dwChannelMask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+        SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     }
 }
 

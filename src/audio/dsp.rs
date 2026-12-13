@@ -37,12 +37,11 @@ pub fn estimate_windows_ceiling_db(ceiling_pct: i32, min_db: f32, max_db: f32) -
     (max_db + 34.0 * c.log10()).clamp(min_db, max_db)
 }
 
-/// 方案 B：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算纯衰减反向抵消与峰值天花板（永不放大音频）。
+/// 方案 B：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算纯线性衰减反向抵消（永不放大、不做动态压缩或削波）。
 ///
-/// 返回 `(comp_db, peak_limit_db)`（均 <= 0.0）：
-/// - `comp_db`：稳态反向衰减 dB，使 `raw_rms_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
-///   轻歌自动享有充足余量（拉高 Windows 音量可正常变响），触及 `ref_db × ceiling%` 后再封顶。
-/// - `peak_limit_db`：软限幅器的 PCM 峰值天花板，为稳态上限留出 10 dB 瞬态余量（不超过 0 dBFS），防止尖峰爆耳。
+/// 返回 `comp_db`（<= 0.0）：
+/// 稳态反向衰减 dB，使 `raw_rms_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
+/// 轻歌自动享有充足余量（拉高 Windows 音量可正常变响），触及 `ref_db × ceiling%` 后再线性封顶。
 pub fn compute_windows_compensation_db(
     ceiling_pct: i32,
     ceiling_ref_db: i32,
@@ -51,10 +50,10 @@ pub fn compute_windows_compensation_db(
     min_db: f32,
     max_db: f32,
     track_rms_db: f32,
-) -> (f32, f32) {
+) -> f32 {
     let pct = ceiling_pct.clamp(1, 100);
     if pct >= 100 {
-        return (0.0, 0.0);
+        return 0.0;
     }
     let target_win_db = match exact_ceiling_db {
         Some(db) if db.is_finite() => db.clamp(min_db, max_db),
@@ -63,12 +62,7 @@ pub fn compute_windows_compensation_db(
     let ref_rms_dbfs = spl_db_to_dbfs(ceiling_ref_db);
     let max_ear_rms_db = ref_rms_dbfs + target_win_db;
     let cur_ear_rms_db = track_rms_db + win_db;
-    let comp_db = -(cur_ear_rms_db - max_ear_rms_db).max(0.0);
-
-    let ref_peak_dbfs = (ref_rms_dbfs + 10.0).min(0.0);
-    let max_ear_peak_db = ref_peak_dbfs + target_win_db;
-    let peak_limit_db = (max_ear_peak_db - win_db).min(0.0);
-    (comp_db, peak_limit_db)
+    -(cur_ear_rms_db - max_ear_rms_db).max(0.0)
 }
 
 pub fn volume_to_gain(volume: f32, log_curve: bool) -> f32 {
@@ -93,19 +87,14 @@ pub struct DspParams {
     pub muted: bool,
     /// 反向抵消超出“ref_db × 上限%”入耳响度的稳态衰减（dB，<= 0.0；0.0 表示未超上限，零缩放）。
     pub win_compensation_db: f32,
-    /// 软限幅器的 PCM 峰值天花板（dB，<= 0.0）。
-    pub win_peak_limit_db: f32,
-    pub limiter_enabled: bool,
     pub log_volume_curve: bool,
 }
 
-/// 零分配实时音频 DSP 管线（运行于独立音频线程，只做纯衰减与保护，永不数字放大）：
-/// 1) 对数/线性用户音量 × Windows 超额反向抵消（<= 1.0）
-/// 2) 立体声联动软限幅器 + C¹ 连续软拐点防超冲（杜绝爆耳偷袭与削波谐波）
+/// 零分配实时音频 DSP 管线（运行于独立音频线程，只做纯线性无损衰减，绝不压缩动态或非线性削波）：
+/// 对数/线性用户音量 × Windows 超额反向抵消（<= 1.0）
 pub struct DspProcessor {
     smoothed_user_gain: f32,
     need_snap_gain: bool,
-    limiter_env: f32,
 }
 
 impl DspProcessor {
@@ -113,13 +102,11 @@ impl DspProcessor {
         Self {
             smoothed_user_gain: 0.0,
             need_snap_gain: true,
-            limiter_env: 0.0,
         }
     }
 
     pub fn reset_for_new_track(&mut self) {
         self.need_snap_gain = true;
-        self.limiter_env = 0.0;
     }
 
     pub fn process_interleaved(
@@ -153,18 +140,8 @@ impl DspProcessor {
         let vol_up_coeff = (-1.0 / (0.015 * sr)).exp();
         let vol_down_coeff = (-1.0 / (0.002 * sr)).exp();
 
-        // 限幅器：0.8ms 极速起控 + 90ms 自然释放 + C¹ 连续软拐点（knee = 0.85 * C）
-        let lim_attack = (-1.0 / (0.0008 * sr)).exp();
-        let lim_release = (-1.0 / (0.090 * sr)).exp();
-        let peak_limit_linear = db_to_linear(params.win_peak_limit_db.min(0.0));
-        let hard_ceiling = (peak_limit_linear * 0.98).max(1e-5);
-        let soft_knee = hard_ceiling * 0.85;
-        let soft_span = (hard_ceiling - soft_knee).max(1e-6);
-
         for f in 0..frames {
             let base = f * channels;
-
-            // 1) 应用用户音量 × Windows 超额反向抵消
             let v_coeff = if target_user_gain < self.smoothed_user_gain {
                 vol_down_coeff
             } else {
@@ -174,40 +151,8 @@ impl DspProcessor {
                 v_coeff * self.smoothed_user_gain + (1.0 - v_coeff) * target_user_gain;
             let total_gain = self.smoothed_user_gain;
 
-            let mut peak = 0.0f32;
             for c in 0..channels {
-                let v = samples[base + c] * total_gain;
-                samples[base + c] = v;
-                peak = peak.max(v.abs());
-            }
-
-            // 2) 立体声联动软限幅器：绝对锁死在设备天花板内，且拐点 C¹ 连续无阶跃失真
-            if params.limiter_enabled {
-                let lim_coeff = if peak > self.limiter_env {
-                    lim_attack
-                } else {
-                    lim_release
-                };
-                self.limiter_env = lim_coeff * self.limiter_env + (1.0 - lim_coeff) * peak;
-
-                if self.limiter_env > hard_ceiling {
-                    let reduction = hard_ceiling / self.limiter_env;
-                    for c in 0..channels {
-                        samples[base + c] *= reduction;
-                    }
-                }
-                for c in 0..channels {
-                    let s = samples[base + c];
-                    let a = s.abs();
-                    if a > soft_knee {
-                        let excess = (a - soft_knee) / soft_span;
-                        samples[base + c] = s.signum() * (soft_knee + soft_span * excess.tanh());
-                    }
-                }
-            } else {
-                for c in 0..channels {
-                    samples[base + c] = samples[base + c].clamp(-1.0, 1.0);
-                }
+                samples[base + c] = (samples[base + c] * total_gain).clamp(-1.0, 1.0);
             }
         }
     }
@@ -403,4 +348,34 @@ pub fn probe_track_audio(path: &Path) -> Option<TrackAudioProbe> {
     };
 
     Some(TrackAudioProbe { duration, rms_db })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsp_applies_pure_linear_gain_without_clipping_transients() {
+        let mut dsp = DspProcessor::new();
+        let mut samples = vec![0.95f32, -0.95, 0.5, -0.5, 0.99, -0.99];
+        let orig = samples.clone();
+        dsp.process_interleaved(
+            &mut samples,
+            2,
+            44_100,
+            DspParams {
+                volume: 1.0,
+                muted: false,
+                win_compensation_db: -6.0206, // ~0.5x
+                log_volume_curve: true,
+            },
+        );
+        for (out, src) in samples.iter().zip(orig.iter()) {
+            let expected = src * db_to_linear(-6.0206);
+            assert!(
+                (out - expected).abs() < 1e-4,
+                "expected pure linear scaling: got={out}, expected={expected}"
+            );
+        }
+    }
 }

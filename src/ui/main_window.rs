@@ -112,7 +112,6 @@ const CMD_PROTECT_LOCK_CURRENT: u32 = 6600;
 const CMD_PROTECT_CEILING_100: u32 = 6608;
 const CMD_PROTECT_CEILING_CUSTOM: u32 = 6609;
 const CMD_PROTECT_DEFAULT_CEILING: u32 = 6610;
-const CMD_PROTECT_LIMITER: u32 = 6612;
 const CMD_PROTECT_LOG_CURVE: u32 = 6613;
 const CMD_PROTECT_REF_DB: u32 = 6614;
 
@@ -327,7 +326,6 @@ impl MainWindow {
                 config.device_ceiling_dbs.clone(),
                 config.default_new_device_ceiling,
                 config.ceiling_ref_db,
-                config.limiter_enabled,
                 config.log_volume_curve,
             );
 
@@ -2011,7 +2009,6 @@ impl MainWindow {
             self.config.device_ceiling_dbs.clone(),
             self.config.default_new_device_ceiling,
             self.config.ceiling_ref_db,
-            self.config.limiter_enabled,
             self.config.log_volume_curve,
         );
         self.bottom_bar.set_device_ceiling(
@@ -3406,11 +3403,6 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
         ));
         items.push(MenuItemSpec::Separator);
         items.push(MenuItemSpec::action_checked(
-            CMD_PROTECT_LIMITER,
-            "防爆耳实时软限幅",
-            a.config.limiter_enabled,
-        ));
-        items.push(MenuItemSpec::action_checked(
             CMD_PROTECT_LOG_CURVE,
             "听感对数音量曲线",
             a.config.log_volume_curve,
@@ -3551,22 +3543,6 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
                         dialogs::show_info(hwnd, "输入无效", "请输入 60 到 110 之间的整数。");
                     }
                 }
-            }
-        }
-        CMD_PROTECT_LIMITER => {
-            let mut a = app.borrow_mut();
-            if !a.destroyed {
-                a.config.limiter_enabled = !a.config.limiter_enabled;
-                let msg = if a.config.limiter_enabled {
-                    "已开启防爆耳实时软限幅"
-                } else {
-                    "已关闭防爆耳实时软限幅"
-                };
-                a.sync_audio_protection();
-                a.save_config();
-                a.list_pane.flash_status(msg);
-                a.relayout();
-                a.invalidate();
             }
         }
         CMD_PROTECT_LOG_CURVE => {

@@ -10,7 +10,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
-/// 基于 Symphonia 的纯 Rust 音频解码器，支持多声道混音至目标声道数及线性重采样。
+/// 基于 Symphonia 的纯 Rust 音频解码器，支持多声道归一化下混及高质量 16-tap Blackman-Sinc 兜底重采样。
+const SINC_HALF_TAPS: usize = 8;
+
 pub struct AudioDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
@@ -27,11 +29,13 @@ pub struct AudioDecoder {
     /// 解码后归一为立体声（交错 L/R f32）的缓冲队列
     stereo_buf: Vec<f32>,
     stereo_pos: usize,
-    /// 线性重采样状态（用于源采样率 != WASAPI 混音器采样率时）
+    /// 16-tap 窗化 Sinc 抗混叠重采样状态（仅当 WASAPI 回退到非源采样率时启用）
     resample_frac: f64,
-    last_l: f32,
-    last_r: f32,
-    has_last: bool,
+    sinc_buf: Vec<(f32, f32)>,
+    sinc_center: usize,
+    sinc_real_end: usize,
+    sinc_inited: bool,
+    sinc_padded_tail: bool,
     eof: bool,
 }
 
@@ -91,11 +95,21 @@ impl AudioDecoder {
             stereo_buf: Vec::new(),
             stereo_pos: 0,
             resample_frac: 0.0,
-            last_l: 0.0,
-            last_r: 0.0,
-            has_last: false,
+            sinc_buf: Vec::new(),
+            sinc_center: 0,
+            sinc_real_end: 0,
+            sinc_inited: false,
+            sinc_padded_tail: false,
             eof: false,
         })
+    }
+
+    /// 返回解码器真实采样率（必要时预解首包以获取准确的流采样率，如 HE-AAC/SBR）。
+    pub fn sample_rate(&mut self) -> u32 {
+        if self.stereo_pos + 2 > self.stereo_buf.len() && !self.eof {
+            self.fill_next_packet();
+        }
+        self.src_sample_rate
     }
 
     pub fn duration_seconds(&self) -> f64 {
@@ -111,7 +125,10 @@ impl AudioDecoder {
     }
 
     pub fn is_eof(&self) -> bool {
-        self.eof && self.stereo_pos >= self.stereo_buf.len()
+        if !self.eof || self.stereo_pos < self.stereo_buf.len() {
+            return false;
+        }
+        !self.sinc_inited || self.sinc_center >= self.sinc_real_end
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -137,7 +154,11 @@ impl AudioDecoder {
         self.stereo_buf.clear();
         self.stereo_pos = 0;
         self.resample_frac = 0.0;
-        self.has_last = false;
+        self.sinc_buf.clear();
+        self.sinc_center = 0;
+        self.sinc_real_end = 0;
+        self.sinc_inited = false;
+        self.sinc_padded_tail = false;
         self.eof = false;
         // 将容器 time_base 时间戳换算为真实秒数，再转源采样率帧号（修复 M4A/MP4/MKV 跳转错位）
         let actual_secs = self
@@ -181,58 +202,60 @@ impl AudioDecoder {
             }
         } else {
             let step = self.src_sample_rate as f64 / target_sample_rate as f64;
-            if !self.has_last {
-                if let Some((l, r)) = self.next_stereo_frame() {
-                    self.last_l = l;
-                    self.last_r = r;
-                    self.has_last = true;
-                } else {
-                    return 0;
-                }
+            let cutoff = (target_sample_rate as f64 / self.src_sample_rate as f64).min(1.0);
+
+            if !self.sinc_inited {
+                self.sinc_buf.clear();
+                self.sinc_buf.resize(SINC_HALF_TAPS, (0.0, 0.0));
+                self.sinc_center = SINC_HALF_TAPS;
+                self.sinc_real_end = SINC_HALF_TAPS;
+                self.sinc_padded_tail = false;
+                self.sinc_inited = true;
             }
 
             while written < max_frames {
-                while self.resample_frac >= 1.0 {
-                    if let Some((l, r)) = self.next_stereo_frame() {
-                        self.last_l = l;
-                        self.last_r = r;
-                        self.resample_frac -= 1.0;
+                let needed_end = self.sinc_center + SINC_HALF_TAPS + 1;
+                while self.sinc_buf.len() < needed_end && !self.sinc_padded_tail {
+                    if let Some(frame) = self.next_stereo_frame() {
+                        self.sinc_buf.push(frame);
+                        self.sinc_real_end += 1;
                     } else {
-                        return written;
+                        self.sinc_buf
+                            .resize(self.sinc_buf.len() + SINC_HALF_TAPS + 1, (0.0, 0.0));
+                        self.sinc_padded_tail = true;
                     }
                 }
 
-                let (next_l, next_r) = match self.peek_stereo_frame() {
-                    Some(v) => v,
-                    None => (self.last_l, self.last_r),
-                };
+                if self.sinc_center >= self.sinc_real_end {
+                    break;
+                }
 
-                let t = self.resample_frac as f32;
-                let l = self.last_l + (next_l - self.last_l) * t;
-                let r = self.last_r + (next_r - self.last_r) * t;
+                let (l, r) = eval_blackman_sinc(
+                    &self.sinc_buf,
+                    self.sinc_center,
+                    self.resample_frac,
+                    cutoff,
+                );
                 write_channel_frame(&mut out[written * target_channels..], target_channels, l, r);
                 written += 1;
-                self.resample_frac += step;
 
-                if self.eof && self.stereo_pos >= self.stereo_buf.len() && self.resample_frac >= 1.0
-                {
-                    break;
+                self.resample_frac += step;
+                if self.resample_frac >= 1.0 {
+                    let adv = self.resample_frac.floor() as usize;
+                    self.resample_frac -= adv as f64;
+                    self.sinc_center += adv;
+                }
+
+                if self.sinc_center > 512 + SINC_HALF_TAPS {
+                    let drop_n = self.sinc_center - SINC_HALF_TAPS;
+                    self.sinc_buf.drain(..drop_n);
+                    self.sinc_center -= drop_n;
+                    self.sinc_real_end = self.sinc_real_end.saturating_sub(drop_n);
                 }
             }
         }
 
         written
-    }
-
-    fn peek_stereo_frame(&mut self) -> Option<(f32, f32)> {
-        if self.stereo_pos + 2 > self.stereo_buf.len() {
-            self.fill_next_packet();
-        }
-        if self.stereo_pos + 2 <= self.stereo_buf.len() {
-            Some((self.stereo_buf[self.stereo_pos], self.stereo_buf[self.stereo_pos + 1]))
-        } else {
-            None
-        }
     }
 
     fn next_stereo_frame(&mut self) -> Option<(f32, f32)> {
@@ -327,16 +350,22 @@ impl AudioDecoder {
                     self.stereo_buf.extend_from_slice(samples);
                 }
                 4 => {
-                    // Quad (FL, FR, RL, RR) 正确左右对称下混
+                    // Quad (FL, FR, RL, RR) 归一化左右对称下混，避免相加削波
+                    let norm = 1.0 / (1.0 + 0.707f32);
                     for chunk in samples.chunks_exact(4) {
-                        let l = chunk[0] + chunk[2] * 0.707;
-                        let r = chunk[1] + chunk[3] * 0.707;
-                        self.stereo_buf.push(l.clamp(-1.0, 1.0));
-                        self.stereo_buf.push(r.clamp(-1.0, 1.0));
+                        let l = (chunk[0] + chunk[2] * 0.707) * norm;
+                        let r = (chunk[1] + chunk[3] * 0.707) * norm;
+                        self.stereo_buf.push(l);
+                        self.stereo_buf.push(r);
                     }
                 }
                 n => {
-                    // 3.0 / 5.0 / 5.1 / 7.1 多声道下混至立体声（FL/FR + 中置 + 环绕）
+                    // 3.0 / 5.0 / 5.1 / 7.1 多声道归一化下混至立体声（FL/FR + 中置 + 环绕）
+                    let norm = match n {
+                        3 => 1.0 / (1.0 + 0.707f32),
+                        5 | 6 | 7 => 1.0 / (1.0 + 0.707 + 0.5),
+                        _ => 1.0 / (1.0 + 0.707 + 0.5 + 0.5),
+                    };
                     for chunk in samples.chunks_exact(n) {
                         let mut l = chunk[0];
                         let mut r = chunk[1];
@@ -356,8 +385,8 @@ impl AudioDecoder {
                                 r += chunk[7] * 0.5;
                             }
                         }
-                        self.stereo_buf.push(l.clamp(-1.0, 1.0));
-                        self.stereo_buf.push(r.clamp(-1.0, 1.0));
+                        self.stereo_buf.push(l * norm);
+                        self.stereo_buf.push(r * norm);
                     }
                 }
             }
@@ -366,6 +395,44 @@ impl AudioDecoder {
                 return;
             }
         }
+    }
+}
+
+/// 16-tap Blackman 窗 Sinc 抗混叠重采样求值（DC 严格归一，降采样时自动缩放截止频率）。
+fn eval_blackman_sinc(buf: &[(f32, f32)], center: usize, frac: f64, cutoff: f64) -> (f32, f32) {
+    use std::f64::consts::PI;
+
+    let half = SINC_HALF_TAPS as f64;
+    let span = 2.0 * half;
+    let mut sum_l = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut w_sum = 0.0f64;
+
+    for k in -(SINC_HALF_TAPS as isize - 1)..=(SINC_HALF_TAPS as isize) {
+        let idx = (center as isize + k) as usize;
+        let x = k as f64 - frac;
+        let u = (x + half) / span;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let sinc = if x.abs() < 1e-9 {
+            1.0
+        } else {
+            let px = PI * cutoff * x;
+            px.sin() / px
+        };
+        let win = 0.42 - 0.5 * (2.0 * PI * u).cos() + 0.08 * (4.0 * PI * u).cos();
+        let w = sinc * win;
+        let (sl, sr) = buf[idx];
+        sum_l += sl as f64 * w;
+        sum_r += sr as f64 * w;
+        w_sum += w;
+    }
+
+    if w_sum.abs() > 1e-9 {
+        ((sum_l / w_sum) as f32, (sum_r / w_sum) as f32)
+    } else {
+        buf[center]
     }
 }
 
@@ -431,5 +498,40 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
         Some(dur)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackman_sinc_preserves_dc_and_high_freq_sine() {
+        // 1. 直流信号必须严格保持 1.0（零增益漂移）
+        let dc = vec![(0.75f32, -0.5f32); 64];
+        for frac in [0.0, 0.25, 0.5, 0.73, 0.99] {
+            let (l, r) = eval_blackman_sinc(&dc, 24, frac, 1.0);
+            assert!((l - 0.75).abs() < 1e-5, "dc l drift: {l}");
+            assert!((r + 0.5).abs() < 1e-5, "dc r drift: {r}");
+        }
+
+        // 2. 44.1kHz 下 10kHz 正弦波在半样本偏移处重采样误差极低（远优于线性插值的 -1.5 dB 衰减）
+        let sr = 44_100.0f64;
+        let freq = 10_000.0f64;
+        let sine: Vec<(f32, f32)> = (0..64)
+            .map(|i| {
+                let v = (2.0 * std::f64::consts::PI * freq * i as f64 / sr).sin() as f32;
+                (v, v)
+            })
+            .collect();
+        let center = 24usize;
+        let frac = 0.5f64;
+        let expected =
+            (2.0 * std::f64::consts::PI * freq * (center as f64 + frac) / sr).sin() as f32;
+        let (got_l, _) = eval_blackman_sinc(&sine, center, frac, 1.0);
+        assert!(
+            (got_l - expected).abs() < 0.02,
+            "10kHz sine error too large: got={got_l}, expected={expected}"
+        );
     }
 }
