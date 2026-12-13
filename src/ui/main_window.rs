@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
@@ -86,6 +86,7 @@ use crate::ui::tray::{
 
 const TIMER_PLAYBACK: usize = 1001;
 const TIMER_ANIMATION: usize = 1002;
+const TIMER_STATUS: usize = 1003;
 
 // 上下文菜单命令段
 const CMD_TRACK_PLAY: u32 = 6001;
@@ -221,6 +222,7 @@ pub struct MainWindow {
     deferred_actions: VecDeque<DeferredAction>,
     tray_menu_open: bool,
     last_tray_menu_closed: Option<Instant>,
+    status_timer_on: Cell<bool>,
     destroyed: bool,
 
     // 窗口交互状态
@@ -373,6 +375,7 @@ impl MainWindow {
                 deferred_actions: VecDeque::new(),
                 tray_menu_open: false,
                 last_tray_menu_closed: None,
+                status_timer_on: Cell::new(false),
                 destroyed: false,
                 client_w_dip: init_w as f32 / dpi_scale,
                 client_h_dip: init_h as f32 / dpi_scale,
@@ -483,6 +486,10 @@ impl MainWindow {
 
     fn invalidate(&self) {
         unsafe {
+            if self.list_pane.has_status() && !self.status_timer_on.get() {
+                SetTimer(self.hwnd, TIMER_STATUS, 250, None);
+                self.status_timer_on.set(true);
+            }
             let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
@@ -2443,6 +2450,14 @@ impl MainWindow {
                     if !self.lyrics_pane.is_animating() {
                         let _ = KillTimer(self.hwnd, TIMER_ANIMATION);
                     }
+                } else if wparam.0 == TIMER_STATUS {
+                    if self.list_pane.tick_status() {
+                        self.invalidate();
+                    }
+                    if !self.list_pane.has_status() {
+                        let _ = KillTimer(self.hwnd, TIMER_STATUS);
+                        self.status_timer_on.set(false);
+                    }
                 }
                 return Some(LRESULT(0));
             }
@@ -2541,6 +2556,8 @@ impl MainWindow {
                 self.deferred_actions.clear();
                 let _ = KillTimer(self.hwnd, TIMER_PLAYBACK);
                 let _ = KillTimer(self.hwnd, TIMER_ANIMATION);
+                let _ = KillTimer(self.hwnd, TIMER_STATUS);
+                self.status_timer_on.set(false);
                 self.metadata_filler.cancel();
                 self.media_keys = None;
                 self.desktop_lyrics = None;

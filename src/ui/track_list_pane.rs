@@ -320,6 +320,10 @@ impl TrackListPane {
         self.playing_path = path;
     }
 
+    pub fn has_status(&self) -> bool {
+        !self.status_message.is_empty()
+    }
+
     pub fn flash_status(&mut self, message: impl Into<String>) {
         let msg = message.into();
         if msg.is_empty() {
@@ -451,9 +455,7 @@ impl TrackListPane {
         // 同步原生 Win32 搜索输入框位置和 DPI 字体
         self.sync_search_hwnd(dpi_scale);
 
-        // 状态条（若有消息则占底部 28 DIP）
-        let has_status = !self.status_message.is_empty();
-        let status_reserve = if has_status { 34.0 } else { 0.0 };
+        // 底部浮层状态提示条（叠加绘制在列表底部，不压缩列表高度，杜绝提示消失后底部残留空白）
         self.rect_status = RectF::new(
             bounds.x + 10.0,
             bounds.bottom() - 32.0,
@@ -462,8 +464,13 @@ impl TrackListPane {
         );
 
         let list_y = top_y + top_h + 8.0;
-        let list_h = (bounds.bottom() - list_y - status_reserve).max(0.0);
-        self.rect_scrollbar = RectF::new(bounds.right() - SCROLLBAR_WIDTH - 2.0, list_y, SCROLLBAR_WIDTH, list_h);
+        let list_h = (bounds.bottom() - list_y).max(0.0);
+        self.rect_scrollbar = RectF::new(
+            bounds.right() - SCROLLBAR_WIDTH - 2.0,
+            list_y + 2.0,
+            SCROLLBAR_WIDTH,
+            (list_h - 4.0).max(0.0),
+        );
         self.rect_list = RectF::new(
             bounds.x + 6.0,
             list_y,
@@ -767,9 +774,15 @@ impl TrackListPane {
             }
         }
 
-        // 4) 底部状态提示条
+        // 4) 底部浮层状态提示条
         if !self.status_message.is_empty() {
-            d2d.fill_rounded_rect(self.rect_status, 4.0, COLOR_PANEL_ALT);
+            d2d.fill_rounded_rect(self.rect_status, 5.0, COLOR_PANEL_ALT);
+            d2d.draw_rounded_rect(
+                self.rect_status,
+                5.0,
+                crate::ui::theme::COLOR_WINDOW_BORDER,
+                1.0,
+            );
             d2d.draw_text(
                 &self.status_message,
                 RectF::new(
