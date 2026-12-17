@@ -5,6 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::audio::dsp;
@@ -47,7 +50,7 @@ impl MetadataFiller {
         let cpus = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let max_parallel = cpus.clamp(2, 6);
+        let max_parallel = (cpus / 2).clamp(1, 2);
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState {
                 queue: Vec::new(),
@@ -122,6 +125,11 @@ impl Drop for MetadataFiller {
 }
 
 fn worker_loop(shared: Arc<Shared>) {
+    // 降低后台扫描与响度计算线程优先级，避免大批量导入时与 UI/音频播放争抢 CPU
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
     loop {
         let next_job = {
             let Ok(mut st) = shared.state.lock() else {

@@ -214,7 +214,7 @@ pub fn probe_track_audio(path: &Path) -> Option<TrackAudioProbe> {
         });
     };
 
-    // 抽样点：短曲直接扫前 24 秒；长曲在 15%/35%/55%/75% 四个位置各抽样 3 秒
+    // 抽样点：短曲直接扫前 16 秒；长曲在 15%/35%/55%/75% 四个位置各抽样 2 秒
     let sample_positions: Vec<f64> = if duration > 45.0 {
         vec![
             duration * 0.15,
@@ -226,9 +226,9 @@ pub fn probe_track_audio(path: &Path) -> Option<TrackAudioProbe> {
         vec![0.0]
     };
     let mut frames_per_window: usize = if sample_positions.len() > 1 {
-        (sr as usize) * 3
+        (sr as usize) * 2
     } else {
-        (sr as usize) * 24
+        (sr as usize) * 16
     };
 
     let gate_block_sq = db_to_linear(NOISE_GATE_RMS_DB).powi(2);
@@ -254,8 +254,8 @@ pub fn probe_track_audio(path: &Path) -> Option<TrackAudioProbe> {
                 .is_err()
             {
                 if idx == 0 {
-                    // 无索引不可寻址流：降级顺序解码前 24 秒，不再直接放弃
-                    frames_per_window = (sr as usize) * 24;
+                    // 无索引不可寻址流：降级顺序解码前 16 秒，不再直接放弃
+                    frames_per_window = (sr as usize) * 16;
                     fallback_sequential = true;
                 } else {
                     break;
