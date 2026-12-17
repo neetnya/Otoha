@@ -248,7 +248,14 @@ fn sniff_file(path: &Path) -> bool {
     };
     buf.truncate(read);
 
-    let text = encoding::decode(&buf);
+    let truncated = (read as u64) < meta.len();
+    let slice = if truncated {
+        trim_truncated_sniff_slice(&buf)
+    } else {
+        &buf[..]
+    };
+
+    let text = encoding::decode(slice);
     if text.trim().is_empty() {
         return false;
     }
@@ -257,4 +264,105 @@ fn sniff_file(path: &Path) -> bool {
         return false;
     }
     !parser::sniff(&text, 0.0).is_empty()
+}
+
+/// 截断读取前 8KB 时对齐换行或字符边界，避免把 UTF-8 多字节字符或 UTF-16 码元从中间劈断。
+fn trim_truncated_sniff_slice(buf: &[u8]) -> &[u8] {
+    if buf.is_empty() {
+        return buf;
+    }
+
+    // UTF-16 BOM 或疑似无 BOM UTF-16：先对齐偶字节边界，再尽量回退到最后一个 UTF-16 换行符
+    let has_utf16_le_bom = buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE;
+    let has_utf16_be_bom = buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF;
+    let looks_utf16 = has_utf16_le_bom
+        || has_utf16_be_bom
+        || (buf.len() >= 4 && buf.iter().take(256).filter(|&&b| b == 0).count() > 32);
+
+    if looks_utf16 {
+        let even_len = buf.len() & !1;
+        let aligned = &buf[..even_len];
+        let start = if has_utf16_le_bom || has_utf16_be_bom { 2 } else { 0 };
+        let mut i = aligned.len();
+        while i >= start + 2 {
+            i -= 2;
+            let is_le_nl = aligned[i] == b'\n' && aligned[i + 1] == 0;
+            let is_be_nl = aligned[i] == 0 && aligned[i + 1] == b'\n';
+            if (is_le_nl || is_be_nl) && i > start {
+                return &aligned[..i + 2];
+            }
+        }
+        return aligned;
+    }
+
+    // 单字节 / UTF-8 / GBK：优先回退到最后一个 '\n'
+    if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        if pos > 0 {
+            return &buf[..pos + 1];
+        }
+    }
+
+    // 无换行时剥离尾部可能被截断的 UTF-8 多字节序列
+    let mut end = buf.len();
+    let mut cont = 0usize;
+    while end > 0 && (buf[end - 1] & 0xC0) == 0x80 && cont < 3 {
+        end -= 1;
+        cont += 1;
+    }
+    if end > 0 {
+        let lead = buf[end - 1];
+        let expected_len = if lead & 0x80 == 0 {
+            1
+        } else if lead & 0xE0 == 0xC0 {
+            2
+        } else if lead & 0xF0 == 0xE0 {
+            3
+        } else if lead & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        if 1 + cont < expected_len {
+            end -= 1;
+        }
+    }
+    &buf[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_truncated_utf8_recovers_valid_utf8() {
+        let s = "[00:01.00]第一行\n[00:02.00]中文歌词截断测试";
+        let bytes = s.as_bytes();
+        // 故意在最后一个汉字的中间字节处截断
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(std::str::from_utf8(cut).is_err());
+        let trimmed = trim_truncated_sniff_slice(cut);
+        assert!(std::str::from_utf8(trimmed).is_ok());
+        assert_eq!(std::str::from_utf8(trimmed).unwrap(), "[00:01.00]第一行\n");
+    }
+
+    #[test]
+    fn trim_truncated_utf8_without_newline_strips_partial_char() {
+        let s = "中文歌词";
+        let cut = &s.as_bytes()[..s.len() - 1];
+        let trimmed = trim_truncated_sniff_slice(cut);
+        assert_eq!(std::str::from_utf8(trimmed).unwrap(), "中文歌");
+    }
+
+    #[test]
+    fn trim_truncated_utf16_aligns_to_even_boundary() {
+        let mut raw = vec![0xFFu8, 0xFE];
+        for ch in "ab\ncd".encode_utf16() {
+            raw.extend_from_slice(&ch.to_le_bytes());
+        }
+        // 截断为奇数长度
+        let cut = &raw[..raw.len() - 1];
+        let trimmed = trim_truncated_sniff_slice(cut);
+        assert_eq!(trimmed.len() % 2, 0);
+        assert_eq!(encoding::decode(trimmed), "ab\n");
+    }
 }
