@@ -264,16 +264,23 @@ impl WasapiOut {
     }
 
     /// 按 WASAPI 事件驱动规范在 Start() 前预填极短静音帧，避免部分蓝牙/USB 声卡首帧爆音或阻塞。
+    /// 仅当缓冲区为空（padding == 0，如首次启动或 Reset 后）时才预填；暂停恢复时保留未播完的缓冲帧，不额外插入静音断层。
     pub fn prefill_silence(&self) {
-        if let Ok(avail) = self.available_frames() {
-            let prefill = avail.min(self.buffer_frames / 2).max(1).min(avail);
-            if prefill > 0 {
-                unsafe {
-                    if self.render_client.GetBuffer(prefill).is_ok() {
-                        let _ = self
-                            .render_client
-                            .ReleaseBuffer(prefill, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
-                    }
+        let padding = match unsafe { self.audio_client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if padding > 0 {
+            return;
+        }
+        let avail = self.buffer_frames;
+        let prefill = avail.min(self.buffer_frames / 2).max(1).min(avail);
+        if prefill > 0 {
+            unsafe {
+                if self.render_client.GetBuffer(prefill).is_ok() {
+                    let _ = self
+                        .render_client
+                        .ReleaseBuffer(prefill, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
             }
         }
