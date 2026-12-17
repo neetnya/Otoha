@@ -1,8 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::StrCmpLogicalW;
+
 use crate::models::group::Group;
 use crate::models::track::Track;
+use crate::native::win32::to_wide;
 
 pub const ADDED: &str = "added";
 pub const TITLE: &str = "title";
@@ -64,29 +68,64 @@ pub fn sort(group: &Group, mode: &str) -> Vec<Track> {
         }
     }
 
-    let mut result = group.tracks.clone();
     match mode {
-        TITLE => result.sort_by(|a, b| {
-            compare_natural(&a.title, &b.title).then_with(|| a.added_order.cmp(&b.added_order))
-        }),
-        TITLE_DESC => result.sort_by(|a, b| {
-            compare_natural(&b.title, &a.title).then_with(|| a.added_order.cmp(&b.added_order))
-        }),
-        DURATION => result.sort_by(|a, b| compare_duration(a, b, true)),
-        DURATION_DESC => result.sort_by(|a, b| compare_duration(a, b, false)),
-        FORMAT => result.sort_by(|a, b| {
-            a.format
-                .to_ascii_lowercase()
-                .cmp(&b.format.to_ascii_lowercase())
-                .then_with(|| compare_natural(&a.title, &b.title))
-                .then_with(|| a.added_order.cmp(&b.added_order))
-        }),
-        PATH => result.sort_by(|a, b| {
-            compare_natural(&a.path, &b.path).then_with(|| a.added_order.cmp(&b.added_order))
-        }),
-        _ => result.sort_by(|a, b| a.added_order.cmp(&b.added_order)),
+        TITLE | TITLE_DESC => {
+            let mut keyed: Vec<(Vec<u16>, Track)> = group
+                .tracks
+                .iter()
+                .map(|t| (to_wide(&t.title), t.clone()))
+                .collect();
+            let desc = mode == TITLE_DESC;
+            keyed.sort_by(|(ka, ta), (kb, tb)| {
+                let ord = if desc {
+                    compare_wide_logical(kb, ka)
+                } else {
+                    compare_wide_logical(ka, kb)
+                };
+                ord.then_with(|| ta.added_order.cmp(&tb.added_order))
+            });
+            keyed.into_iter().map(|(_, t)| t).collect()
+        }
+        DURATION => {
+            let mut result = group.tracks.clone();
+            result.sort_by(|a, b| compare_duration(a, b, true));
+            result
+        }
+        DURATION_DESC => {
+            let mut result = group.tracks.clone();
+            result.sort_by(|a, b| compare_duration(a, b, false));
+            result
+        }
+        FORMAT => {
+            let mut keyed: Vec<(String, Vec<u16>, Track)> = group
+                .tracks
+                .iter()
+                .map(|t| (t.format.to_ascii_lowercase(), to_wide(&t.title), t.clone()))
+                .collect();
+            keyed.sort_by(|(fa, ka, ta), (fb, kb, tb)| {
+                fa.cmp(fb)
+                    .then_with(|| compare_wide_logical(ka, kb))
+                    .then_with(|| ta.added_order.cmp(&tb.added_order))
+            });
+            keyed.into_iter().map(|(_, _, t)| t).collect()
+        }
+        PATH => {
+            let mut keyed: Vec<(Vec<u16>, Track)> = group
+                .tracks
+                .iter()
+                .map(|t| (to_wide(&t.path), t.clone()))
+                .collect();
+            keyed.sort_by(|(ka, ta), (kb, tb)| {
+                compare_wide_logical(ka, kb).then_with(|| ta.added_order.cmp(&tb.added_order))
+            });
+            keyed.into_iter().map(|(_, t)| t).collect()
+        }
+        _ => {
+            let mut result = group.tracks.clone();
+            result.sort_by(|a, b| a.added_order.cmp(&b.added_order));
+            result
+        }
     }
-    result
 }
 
 fn is_unknown_duration(d: f64) -> bool {
@@ -111,79 +150,17 @@ fn compare_duration(a: &Track, b: &Track, ascending: bool) -> Ordering {
     }
 }
 
-/// 零分配自然排序：连续数字段按数值比较（如 "Track 2" < "Track 10"），其余忽略大小写比较。
-pub fn compare_natural(a: &str, b: &str) -> Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-
-    loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                // 跳过前导 0 并记录总位数，零分配流式比较数值段
-                let mut lead_a = 0usize;
-                while matches!(ia.peek(), Some('0')) {
-                    ia.next();
-                    lead_a += 1;
-                }
-                let mut lead_b = 0usize;
-                while matches!(ib.peek(), Some('0')) {
-                    ib.next();
-                    lead_b += 1;
-                }
-
-                let mut sig_a = 0usize;
-                let mut sig_b = 0usize;
-                let mut first_diff = Ordering::Equal;
-
-                loop {
-                    let da = ia.peek().copied().filter(|c| c.is_ascii_digit());
-                    let db = ib.peek().copied().filter(|c| c.is_ascii_digit());
-                    match (da, db) {
-                        (Some(xa), Some(xb)) => {
-                            ia.next();
-                            ib.next();
-                            sig_a += 1;
-                            sig_b += 1;
-                            if first_diff == Ordering::Equal && xa != xb {
-                                first_diff = xa.cmp(&xb);
-                            }
-                        }
-                        (Some(_), None) => {
-                            ia.next();
-                            sig_a += 1;
-                        }
-                        (None, Some(_)) => {
-                            ib.next();
-                            sig_b += 1;
-                        }
-                        (None, None) => break,
-                    }
-                }
-
-                if sig_a != sig_b {
-                    return sig_a.cmp(&sig_b);
-                }
-                if first_diff != Ordering::Equal {
-                    return first_diff;
-                }
-                let raw_a = lead_a + sig_a;
-                let raw_b = lead_b + sig_b;
-                if raw_a != raw_b {
-                    return raw_a.cmp(&raw_b);
-                }
-            }
-            (Some(ca), Some(cb)) => {
-                ia.next();
-                ib.next();
-                let la = ca.to_lowercase().next().unwrap_or(ca);
-                let lb = cb.to_lowercase().next().unwrap_or(cb);
-                if la != lb {
-                    return la.cmp(&lb);
-                }
-            }
-        }
-    }
+#[inline]
+fn compare_wide_logical(a: &[u16], b: &[u16]) -> Ordering {
+    let cmp = unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) };
+    cmp.cmp(&0)
 }
+
+/// Windows 文化感知自然排序（与资源管理器一致，支持中文拼音序、全半角与数字段数值比较）。
+#[allow(dead_code)]
+pub fn compare_natural(a: &str, b: &str) -> Ordering {
+    let wa = to_wide(a);
+    let wb = to_wide(b);
+    compare_wide_logical(&wa, &wb)
+}
+
