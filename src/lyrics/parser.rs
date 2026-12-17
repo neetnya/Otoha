@@ -337,7 +337,7 @@ fn parse_vtt_or_srt(text: &str, fallback_duration: f64, is_vtt: bool) -> LyricsD
                     break;
                 }
                 let cleaned = if is_vtt {
-                    strip_simple_html_tags(cur)
+                    clean_subtitle_line(cur)
                 } else {
                     cur.to_string()
                 };
@@ -415,17 +415,101 @@ fn parse_hms_timestamp(tok: &str) -> Option<f64> {
     }
 }
 
-fn strip_simple_html_tags(s: &str) -> String {
+fn clean_subtitle_line(s: &str) -> String {
+    let stripped = strip_subtitle_tags(s);
+    unescape_html_entities(&stripped)
+}
+
+fn is_whitelisted_subtitle_tag(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // WebVTT 逐词时间戳标签，例如 <00:12.345>
+    if parse_hms_timestamp(trimmed).is_some() {
+        return true;
+    }
+    let body = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let name_end = body
+        .find(|c: char| c.is_ascii_whitespace() || c == '.' || c == '/' || c == ':')
+        .unwrap_or(body.len());
+    let name = &body[..name_end];
+    if name.is_empty() || !name.is_ascii() {
+        return false;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "c" | "i" | "b" | "u" | "s" | "ruby" | "rt" | "v" | "lang" | "font" | "br" | "span" | "div" | "p"
+    )
+}
+
+fn strip_subtitle_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        if c == '<' {
-            in_tag = true;
-        } else if c == '>' && in_tag {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(c);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_close) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                let inner = &s[i + 1..i + 1 + rel_close];
+                // 若标签内部又包含 '<'，说明前一个 '<' 只是普通符号（如 "a < b <c>"）
+                if !inner.contains('<') && is_whitelisted_subtitle_tag(inner) {
+                    i = i + 2 + rel_close;
+                    continue;
+                }
+            }
         }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn unescape_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = bytes[i + 1..].iter().take(12).position(|&b| b == b';') {
+                let ent = &s[i + 1..i + 1 + rel_semi];
+                let decoded = match ent {
+                    "amp" => Some("&".to_string()),
+                    "lt" => Some("<".to_string()),
+                    "gt" => Some(">".to_string()),
+                    "quot" => Some("\"".to_string()),
+                    "apos" => Some("'".to_string()),
+                    "nbsp" => Some(" ".to_string()),
+                    "lrm" => Some("\u{200E}".to_string()),
+                    "rlm" => Some("\u{200F}".to_string()),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                    }
+                    _ if ent.starts_with('#') => ent[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string()),
+                    _ => None,
+                };
+                if let Some(rep) = decoded {
+                    out.push_str(&rep);
+                    i = i + 2 + rel_semi;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -556,4 +640,17 @@ fn parse_plain(text: &str) -> LyricsDocument {
         }
     }
     doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vtt_preserves_non_tag_angle_brackets_and_unescapes_entities() {
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:04.000\n<合唱> <c.yellow>You &amp; Me</c> &lt;3 <00:02.500><i>forever</i>\n";
+        let doc = parse(vtt, "song.vtt", 10.0);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].text, "<合唱> You & Me <3 forever");
+    }
 }
