@@ -336,11 +336,7 @@ fn parse_vtt_or_srt(text: &str, fallback_duration: f64, is_vtt: bool) -> LyricsD
                 if cur.is_empty() {
                     break;
                 }
-                let cleaned = if is_vtt {
-                    clean_subtitle_line(cur)
-                } else {
-                    cur.to_string()
-                };
+                let cleaned = clean_subtitle_line(cur);
                 if !cleaned.trim().is_empty() {
                     body.push(cleaned.trim().to_string());
                 }
@@ -652,5 +648,13 @@ mod tests {
         let doc = parse(vtt, "song.vtt", 10.0);
         assert_eq!(doc.lines.len(), 1);
         assert_eq!(doc.lines[0].text, "<合唱> You & Me <3 forever");
+    }
+
+    #[test]
+    fn srt_strips_formatting_tags_and_preserves_plain_brackets() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,500\n<i><font color=\"#ffcc00\">Hello &amp; World</font></i> <旁白>\n";
+        let doc = parse(srt, "song.srt", 10.0);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].text, "Hello & World <旁白>");
     }
 }
