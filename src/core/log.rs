@@ -88,7 +88,7 @@ fn write_entry(level: &str, msg: &str) {
 fn format_local_timestamp() -> String {
     let st = unsafe { GetLocalTime() };
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
     )
 }
