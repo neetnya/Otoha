@@ -143,6 +143,7 @@ enum ImportKind {
 struct ImportResult {
     kind: ImportKind,
     tracks: Vec<Track>,
+    skipped_unsupported: usize,
 }
 
 struct LyricsLoadResult {
@@ -915,9 +916,13 @@ impl MainWindow {
         let raw_hwnd = self.hwnd.0 as isize;
         thread::spawn(move || {
             let mut counter = 0;
-            let tracks = scanner::from_files(&paths, &mut counter);
+            let scan = scanner::from_files(&paths, &mut counter);
             if let Ok(mut q) = pending.lock() {
-                q.push(ImportResult { kind, tracks });
+                q.push(ImportResult {
+                    kind,
+                    tracks: scan.tracks,
+                    skipped_unsupported: scan.skipped_unsupported,
+                });
             }
             unsafe {
                 let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_APP_IMPORT_DONE, None, None);
@@ -936,10 +941,15 @@ impl MainWindow {
             match res.kind {
                 ImportKind::NewGroup { group_name } => {
                     if res.tracks.is_empty() {
-                        self.defer(DeferredAction::ShowInfo(
-                            "没有找到音频".to_string(),
-                            "这个文件夹里没有找到支持的音频文件。".to_string(),
-                        ));
+                        let msg = if res.skipped_unsupported > 0 {
+                            format!(
+                                "这个文件夹里没有找到支持的音频文件（跳过了 {} 个不支持的文件）。",
+                                res.skipped_unsupported
+                            )
+                        } else {
+                            "这个文件夹里没有找到支持的音频文件。".to_string()
+                        };
+                        self.defer(DeferredAction::ShowInfo("没有找到音频".to_string(), msg));
                         self.list_pane.flash_status("");
                         continue;
                     }
@@ -957,22 +967,29 @@ impl MainWindow {
                     self.apply_current_group(false);
                     self.metadata_filler.enqueue(meta_paths);
                     self.save_config();
-                    self.list_pane.flash_status(format!("已导入 {count} 首"));
+                    let status = if res.skipped_unsupported > 0 {
+                        format!("已导入 {count} 首（跳过 {} 个不支持的文件）", res.skipped_unsupported)
+                    } else {
+                        format!("已导入 {count} 首")
+                    };
+                    self.list_pane.flash_status(status);
                 }
                 ImportKind::AddToGroup {
                     group_id,
                     from_drop,
                 } => {
                     if res.tracks.is_empty() {
-                        let tip = if from_drop {
-                            "拖进来的内容里没有支持的音频文件。"
+                        let base_tip = if from_drop {
+                            "拖进来的内容里没有支持的音频文件"
                         } else {
-                            "所选内容里没有支持的音频文件。"
+                            "所选内容里没有支持的音频文件"
                         };
-                        self.defer(DeferredAction::ShowInfo(
-                            "没有找到音频".to_string(),
-                            tip.to_string(),
-                        ));
+                        let tip = if res.skipped_unsupported > 0 {
+                            format!("{base_tip}（跳过了 {} 个不支持的文件）。", res.skipped_unsupported)
+                        } else {
+                            format!("{base_tip}。")
+                        };
+                        self.defer(DeferredAction::ShowInfo("没有找到音频".to_string(), tip));
                         self.list_pane.flash_status("");
                         continue;
                     }
@@ -981,7 +998,20 @@ impl MainWindow {
                     self.metadata_filler.enqueue(meta_paths);
                     self.save_config();
                     if added_count > 0 {
-                        self.list_pane.flash_status(format!("已导入 {added_count} 首"));
+                        let status = if res.skipped_unsupported > 0 {
+                            format!(
+                                "已导入 {added_count} 首（跳过 {} 个不支持的文件）",
+                                res.skipped_unsupported
+                            )
+                        } else {
+                            format!("已导入 {added_count} 首")
+                        };
+                        self.list_pane.flash_status(status);
+                    } else if res.skipped_unsupported > 0 {
+                        self.list_pane.flash_status(format!(
+                            "所选曲目已在当前分组中（跳过 {} 个不支持的文件）",
+                            res.skipped_unsupported
+                        ));
                     } else {
                         self.list_pane.flash_status("所选曲目已在当前分组中");
                     }
@@ -991,7 +1021,14 @@ impl MainWindow {
                     first_existing_group,
                     first_target_is_existing,
                 } => {
-                    self.list_pane.flash_status("");
+                    if res.skipped_unsupported > 0 {
+                        self.list_pane.flash_status(format!(
+                            "跳过 {} 个不支持的文件",
+                            res.skipped_unsupported
+                        ));
+                    } else {
+                        self.list_pane.flash_status("");
+                    }
                     if res.tracks.is_empty() {
                         if let Some(p) = first_existing_path {
                             if let Some(gid) = first_existing_group {

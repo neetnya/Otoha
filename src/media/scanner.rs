@@ -12,6 +12,18 @@ pub const AUDIO_EXTENSIONS: [&str; 11] = [
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "aiff", "aif", "aifc", "mp4", "m4b",
 ];
 
+/// 常见但当前解码器不支持的音频扩展名（扫描目录时统计跳过数量，避免把歌词/封面图计入不支持音频）。
+const UNSUPPORTED_AUDIO_EXTENSIONS: [&str; 22] = [
+    "wma", "ape", "wv", "mpc", "opus", "oga", "spx", "mka", "webm", "dsf", "dff", "tak", "tta",
+    "ac3", "dts", "amr", "mid", "midi", "ra", "rm", "asf", "caf",
+];
+
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    pub tracks: Vec<Track>,
+    pub skipped_unsupported: usize,
+}
+
 pub fn audio_filter_spec() -> String {
     AUDIO_EXTENSIONS
         .iter()
@@ -28,21 +40,34 @@ pub fn is_audio_file(path: &Path) -> bool {
     AUDIO_EXTENSIONS.iter().any(|&e| e == lower)
 }
 
-pub fn scan_folder(folder: &Path, order_counter: &mut i32) -> Vec<Track> {
+fn is_known_unsupported_audio(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    UNSUPPORTED_AUDIO_EXTENSIONS.iter().any(|&e| e == lower)
+}
+
+pub fn scan_folder(folder: &Path, order_counter: &mut i32) -> ScanResult {
     let mut files = Vec::new();
-    collect_audio_files(folder, &mut files);
+    let mut skipped_unsupported = 0usize;
+    collect_audio_files(folder, &mut files, &mut skipped_unsupported);
     files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    files
+    let tracks = files
         .into_iter()
         .map(|f| {
             let order = *order_counter;
             *order_counter += 1;
             Track::from_file(&f, order)
         })
-        .collect()
+        .collect();
+    ScanResult {
+        tracks,
+        skipped_unsupported,
+    }
 }
 
-fn collect_audio_files(dir: &Path, out: &mut Vec<String>) {
+fn collect_audio_files(dir: &Path, out: &mut Vec<String>, skipped_unsupported: &mut usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -56,16 +81,21 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<String>) {
             continue;
         }
         if ft.is_dir() {
-            collect_audio_files(&path, out);
-        } else if ft.is_file() && is_audio_file(&path) {
-            out.push(path.to_string_lossy().into_owned());
+            collect_audio_files(&path, out, skipped_unsupported);
+        } else if ft.is_file() {
+            if is_audio_file(&path) {
+                out.push(path.to_string_lossy().into_owned());
+            } else if is_known_unsupported_audio(&path) {
+                *skipped_unsupported += 1;
+            }
         }
     }
 }
 
-pub fn from_files(paths: &[String], order_counter: &mut i32) -> Vec<Track> {
-    let mut result = Vec::new();
+pub fn from_files(paths: &[String], order_counter: &mut i32) -> ScanResult {
+    let mut tracks = Vec::new();
     let mut seen = HashSet::new();
+    let mut skipped_unsupported = 0usize;
 
     for raw in paths {
         if raw.trim().is_empty() {
@@ -73,23 +103,32 @@ pub fn from_files(paths: &[String], order_counter: &mut i32) -> Vec<Track> {
         }
         let p = Path::new(raw);
         if p.is_dir() {
-            for t in scan_folder(p, order_counter) {
+            let folder_res = scan_folder(p, order_counter);
+            skipped_unsupported += folder_res.skipped_unsupported;
+            for t in folder_res.tracks {
                 let key = normalize_key(&t.path);
                 if seen.insert(key) {
-                    result.push(t);
+                    tracks.push(t);
                 }
             }
-        } else if p.is_file() && is_audio_file(p) {
-            let key = normalize_key(raw);
-            if seen.insert(key) {
-                let order = *order_counter;
-                *order_counter += 1;
-                result.push(Track::from_file(raw, order));
+        } else if p.is_file() {
+            if is_audio_file(p) {
+                let key = normalize_key(raw);
+                if seen.insert(key) {
+                    let order = *order_counter;
+                    *order_counter += 1;
+                    tracks.push(Track::from_file(raw, order));
+                }
+            } else {
+                skipped_unsupported += 1;
             }
         }
     }
 
-    result
+    ScanResult {
+        tracks,
+        skipped_unsupported,
+    }
 }
 
 fn normalize_key(path: &str) -> String {
