@@ -44,11 +44,13 @@ enum Command {
     Play {
         path: String,
         start_seconds: f64,
+        track_rms_db: Option<f32>,
         generation: u64,
     },
     Load {
         path: String,
         start_seconds: f64,
+        track_rms_db: Option<f32>,
         generation: u64,
     },
     Pause,
@@ -273,8 +275,13 @@ impl SharedState {
             .store(0.0f64.to_bits(), Ordering::Relaxed);
         self.duration_bits
             .store(0.0f64.to_bits(), Ordering::Relaxed);
+        self.track_rms_db_bits
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
         if let Ok(mut g) = self.current_path.lock() {
             *g = None;
+        }
+        if self.recompute_compensation() {
+            self.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
         }
     }
 }
@@ -549,7 +556,6 @@ impl Player {
         } else {
             0.0
         };
-        self.set_track_rms_db(track_rms_db);
         if let Ok(mut g) = self.shared.current_path.lock() {
             *g = Some(path.clone());
         }
@@ -559,6 +565,7 @@ impl Player {
         let _ = self.tx.send(Command::Play {
             path,
             start_seconds: start,
+            track_rms_db,
             generation: gen,
         });
     }
@@ -570,7 +577,6 @@ impl Player {
         } else {
             0.0
         };
-        self.set_track_rms_db(track_rms_db);
         if let Ok(mut g) = self.shared.current_path.lock() {
             *g = Some(path.clone());
         }
@@ -583,6 +589,7 @@ impl Player {
         let _ = self.tx.send(Command::Load {
             path,
             start_seconds: start,
+            track_rms_db,
             generation: gen,
         });
     }
@@ -649,6 +656,7 @@ fn try_reopen_output(
     monitor: &mut DeviceMonitor,
     shared: &SharedState,
     output: &mut Option<WasapiOut>,
+    dsp: &mut DspProcessor,
     preferred_sr: Option<u32>,
 ) -> bool {
     *output = None;
@@ -658,6 +666,8 @@ fn try_reopen_output(
             if let Some(vol) = new_out.read_windows_volume() {
                 let _ = shared.update_windows_volume(vol);
             }
+            // 热切到新设备（如插上高灵敏度耳机）时首帧直接对齐新目标衰减，防止沿用旧设备高增益
+            dsp.reset_for_new_track();
             shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
             if new_out.start().is_ok() {
                 *output = Some(new_out);
@@ -782,7 +792,7 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
                 if device_changed {
                     log::info(&format!("播放中检测到音频设备热切换: {}", dev.name));
                     let pref_sr = decoder.as_mut().map(|d| d.sample_rate());
-                    if !try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
+                    if !try_reopen_output(&mut monitor, &shared, &mut output, &mut dsp, pref_sr) {
                         playing = false;
                         shared.is_playing.store(false, Ordering::Relaxed);
                         shared.is_paused.store(true, Ordering::Relaxed);
@@ -807,7 +817,7 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
             Err(e) => {
                 log::warn(&format!("音频设备中断，尝试热重建输出: {e}"));
                 let pref_sr = Some(dec.sample_rate());
-                if try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
+                if try_reopen_output(&mut monitor, &shared, &mut output, &mut dsp, pref_sr) {
                     continue;
                 }
                 playing = false;
@@ -860,7 +870,7 @@ fn audio_thread_main(rx: Receiver<Command>, shared: Arc<SharedState>) {
             {
                 log::warn(&format!("写入 WASAPI 缓冲失败，尝试热重建: {e}"));
                 let pref_sr = Some(dec.sample_rate());
-                if try_reopen_output(&mut monitor, &shared, &mut output, pref_sr) {
+                if try_reopen_output(&mut monitor, &shared, &mut output, &mut dsp, pref_sr) {
                     continue;
                 }
                 playing = false;
@@ -1028,6 +1038,7 @@ fn handle_command(
         Command::Play {
             path,
             start_seconds,
+            track_rms_db,
             generation,
         } => {
             if generation != shared.generation.load(Ordering::SeqCst) {
@@ -1036,6 +1047,7 @@ fn handle_command(
             open_track(
                 &path,
                 start_seconds,
+                track_rms_db,
                 true,
                 generation,
                 monitor,
@@ -1051,6 +1063,7 @@ fn handle_command(
         Command::Load {
             path,
             start_seconds,
+            track_rms_db,
             generation,
         } => {
             if generation != shared.generation.load(Ordering::SeqCst) {
@@ -1059,6 +1072,7 @@ fn handle_command(
             open_track(
                 &path,
                 start_seconds,
+                track_rms_db,
                 false,
                 generation,
                 monitor,
@@ -1079,6 +1093,7 @@ fn handle_command(
 fn open_track(
     path: &str,
     start_seconds: f64,
+    track_rms_db: Option<f32>,
     auto_play: bool,
     generation: u64,
     monitor: &mut DeviceMonitor,
@@ -1097,6 +1112,13 @@ fn open_track(
     *decoder = None;
     *active_path = None;
     *active_generation = generation;
+
+    // 停掉旧曲目后再切新曲目 RMS，避免污染上一首尾音或被过期命令误改
+    let rms_bits = track_rms_db.filter(|v| v.is_finite()).unwrap_or(f32::NAN).to_bits();
+    shared.track_rms_db_bits.store(rms_bits, Ordering::Relaxed);
+    if shared.recompute_compensation() {
+        shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+    }
 
     let pb = PathBuf::from(path);
     if !pb.exists() {
