@@ -173,12 +173,19 @@ impl SharedState {
         let max_db = f32::from_bits(self.win_vol_max_db_bits.load(Ordering::Relaxed));
 
         let mut exact_db = f32::from_bits(self.active_ceiling_db_bits.load(Ordering::Relaxed));
-        // 若 Windows 当前恰好位于设定百分比附近，自动捕捉该驱动真实的精确硬件 dB
+        // 若 Windows 当前恰好位于设定百分比附近，自动捕捉该驱动真实的精确硬件 dB 并缓存到设备表
         let c = ceiling_pct as f32 / 100.0;
         if !exact_db.is_finite() && (win_scalar - c).abs() <= 0.006 && win_db.is_finite() {
             exact_db = win_db;
             self.active_ceiling_db_bits
                 .store(win_db.to_bits(), Ordering::Relaxed);
+            if let Ok(cur) = self.current_device.try_lock() {
+                if let Some(ref dev) = *cur {
+                    if let Ok(mut dbs) = self.device_ceiling_dbs.try_lock() {
+                        dbs.insert(dev.id.clone(), win_db);
+                    }
+                }
+            }
         }
 
         let track_rms_db = self.current_track_rms_db();
@@ -364,9 +371,10 @@ impl Player {
         log_volume_curve: bool,
     ) {
         let def_c = default_new_device_ceiling.clamp(1, 100);
-        self.shared
+        let prev_def_c = self
+            .shared
             .default_new_device_ceiling
-            .store(def_c, Ordering::SeqCst);
+            .swap(def_c, Ordering::SeqCst);
         self.shared
             .ceiling_ref_db
             .store(ceiling_ref_db.clamp(60, 110), Ordering::SeqCst);
@@ -374,11 +382,47 @@ impl Player {
             .log_volume_curve
             .store(log_volume_curve, Ordering::Relaxed);
 
+        let prev_ceilings = self
+            .shared
+            .device_ceilings
+            .lock()
+            .ok()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let prev_dbs = self
+            .shared
+            .device_ceiling_dbs
+            .lock()
+            .ok()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        // 若某设备上限百分比未变且此前已自动捕捉过硬件精确 dB，保留之以避免改其他设置时音量跳变
+        let mut merged_dbs = device_ceiling_dbs;
+        for (dev_id, prev_db) in prev_dbs {
+            if !prev_db.is_finite() || merged_dbs.contains_key(&dev_id) {
+                continue;
+            }
+            let old_pct = prev_ceilings
+                .get(&dev_id)
+                .copied()
+                .unwrap_or(prev_def_c)
+                .clamp(1, 100);
+            let new_pct = device_ceilings
+                .get(&dev_id)
+                .copied()
+                .unwrap_or(def_c)
+                .clamp(1, 100);
+            if old_pct == new_pct && new_pct < 100 {
+                merged_dbs.insert(dev_id, prev_db);
+            }
+        }
+
         if let Ok(mut map) = self.shared.device_ceilings.lock() {
             *map = device_ceilings;
         }
         if let Ok(mut map) = self.shared.device_ceiling_dbs.lock() {
-            *map = device_ceiling_dbs;
+            *map = merged_dbs;
         }
 
         // 立刻刷新当前活跃设备的上限与补偿 dB

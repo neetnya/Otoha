@@ -301,6 +301,15 @@ impl Config {
         for v in self.device_ceilings.values_mut() {
             *v = (*v).clamp(1, 100);
         }
+        self.device_ceiling_dbs.retain(|id, db| {
+            db.is_finite()
+                && self
+                    .device_ceilings
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.default_new_device_ceiling)
+                    < 100
+        });
         if !self.window_width.is_finite() || self.window_width < 400.0 {
             self.window_width = 1180.0;
         }

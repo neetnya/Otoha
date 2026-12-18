@@ -27,14 +27,16 @@ pub struct TrackAudioProbe {
     pub rms_db: Option<f32>,
 }
 
-/// 估算 Windows 系统音量标量百分比对应的设备 dB（贴合 Win7/10/11 标准音频对数曲线）。
+/// 估算 Windows 系统音量标量百分比对应的设备 dB（按设备真实 [min_db, max_db] 动态范围缩放标准对数曲线）。
 pub fn estimate_windows_ceiling_db(ceiling_pct: i32, min_db: f32, max_db: f32) -> f32 {
     let pct = ceiling_pct.clamp(1, 100);
     if pct >= 100 {
         return max_db;
     }
     let c = (pct as f32 / 100.0).max(0.005);
-    (max_db + 34.0 * c.log10()).clamp(min_db, max_db)
+    let range = (max_db - min_db).max(1.0);
+    let slope = 34.0 * (range / 65.25);
+    (max_db + slope * c.log10()).clamp(min_db, max_db)
 }
 
 /// 方案 B：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算纯线性衰减反向抵消（永不放大、不做动态压缩或削波）。
@@ -439,5 +441,20 @@ mod tests {
             0.0,
         );
         assert_eq!(comp_muted, 0.0);
+    }
+
+    #[test]
+    fn estimate_ceiling_db_scales_with_device_dynamic_range() {
+        // Standard -65.25..0 dB device matches 34 * log10(c)
+        let std_15 = estimate_windows_ceiling_db(15, -65.25, 0.0);
+        assert!((std_15 - (-28.01)).abs() < 0.1, "std_15={std_15}");
+
+        // Narrow-range Bluetooth headset (-30..0 dB) should be proportionally shallower
+        let bt_15 = estimate_windows_ceiling_db(15, -30.0, 0.0);
+        assert!(bt_15 > -15.0 && bt_15 < -11.0, "bt_15={bt_15}");
+
+        // Wide-range USB DAC (-96..0 dB) should be proportionally deeper
+        let dac_15 = estimate_windows_ceiling_db(15, -96.0, 0.0);
+        assert!(dac_15 > -44.0 && dac_15 < -38.0, "dac_15={dac_15}");
     }
 }
