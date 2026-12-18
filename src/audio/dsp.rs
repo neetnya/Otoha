@@ -40,8 +40,8 @@ pub fn estimate_windows_ceiling_db(ceiling_pct: i32, min_db: f32, max_db: f32) -
 /// 方案 B：按“ceiling_ref_db × 上限百分比 = 最大入耳响度”计算纯线性衰减反向抵消（永不放大、不做动态压缩或削波）。
 ///
 /// 返回 `comp_db`（<= 0.0）：
-/// 稳态反向衰减 dB，使 `raw_rms_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
-/// 轻歌自动享有充足余量（拉高 Windows 音量可正常变响），触及 `ref_db × ceiling%` 后再线性封顶。
+/// 稳态反向衰减 dB，使 `track_rms_db + user_vol_db + win_db + comp_db <= ref_rms_dbfs + target_win_db`。
+/// 轻歌或软件内调低音量时自动享有充足余量（拉高 Windows 音量可正常变响），真实入耳触及 `ref_db × ceiling%` 后再线性封顶。
 pub fn compute_windows_compensation_db(
     ceiling_pct: i32,
     ceiling_ref_db: i32,
@@ -50,18 +50,20 @@ pub fn compute_windows_compensation_db(
     min_db: f32,
     max_db: f32,
     track_rms_db: f32,
+    user_vol_gain: f32,
 ) -> f32 {
     let pct = ceiling_pct.clamp(1, 100);
-    if pct >= 100 {
+    if pct >= 100 || !user_vol_gain.is_finite() || user_vol_gain <= 0.0001 {
         return 0.0;
     }
     let target_win_db = match exact_ceiling_db {
         Some(db) if db.is_finite() => db.clamp(min_db, max_db),
         _ => estimate_windows_ceiling_db(pct, min_db, max_db),
     };
+    let user_vol_db = 20.0 * user_vol_gain.clamp(0.0001, 1.0).log10();
     let ref_rms_dbfs = spl_db_to_dbfs(ceiling_ref_db);
     let max_ear_rms_db = ref_rms_dbfs + target_win_db;
-    let cur_ear_rms_db = track_rms_db + win_db;
+    let cur_ear_rms_db = track_rms_db + user_vol_db + win_db;
     -(cur_ear_rms_db - max_ear_rms_db).max(0.0)
 }
 
@@ -377,5 +379,65 @@ mod tests {
                 "expected pure linear scaling: got={out}, expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn compensation_accounts_for_app_volume_without_double_attenuation() {
+        let ref_db = 90;
+        let track_rms_db = spl_db_to_dbfs(90); // -17 dBFS
+        let ceiling_db = -28.0; // e.g. 15%
+
+        // App at 100% (0 dB), Windows 8 dB above ceiling -> compensate -8 dB
+        let comp_full = compute_windows_compensation_db(
+            15,
+            ref_db,
+            Some(ceiling_db),
+            -20.0,
+            -65.25,
+            0.0,
+            track_rms_db,
+            1.0,
+        );
+        assert!((comp_full - (-8.0)).abs() < 1e-3, "got {comp_full}");
+
+        // App at 50% log curve (0.25 -> -12.04 dB), Windows 8 dB above ceiling -> still below ceiling
+        let comp_half = compute_windows_compensation_db(
+            15,
+            ref_db,
+            Some(ceiling_db),
+            -20.0,
+            -65.25,
+            0.0,
+            track_rms_db,
+            0.25,
+        );
+        assert_eq!(comp_half, 0.0);
+
+        // App at 50% log curve (-12.04 dB), Windows at 0 dB (+28 dB above ceiling) -> only compensate excess ~15.96 dB
+        let comp_high = compute_windows_compensation_db(
+            15,
+            ref_db,
+            Some(ceiling_db),
+            0.0,
+            -65.25,
+            0.0,
+            track_rms_db,
+            0.25,
+        );
+        let expected = -(28.0 + 20.0 * 0.25f32.log10());
+        assert!((comp_high - expected).abs() < 1e-3, "got {comp_high}, expected {expected}");
+
+        // Muted -> no compensation
+        let comp_muted = compute_windows_compensation_db(
+            15,
+            ref_db,
+            Some(ceiling_db),
+            0.0,
+            -65.25,
+            0.0,
+            track_rms_db,
+            0.0,
+        );
+        assert_eq!(comp_muted, 0.0);
     }
 }

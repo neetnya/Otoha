@@ -182,6 +182,12 @@ impl SharedState {
         }
 
         let track_rms_db = self.current_track_rms_db();
+        let user_vol_gain = if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            let vol = f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            dsp::volume_to_gain(vol, self.log_volume_curve.load(Ordering::Relaxed))
+        };
         let comp_db = dsp::compute_windows_compensation_db(
             ceiling_pct,
             ceiling_ref_db,
@@ -194,6 +200,7 @@ impl SharedState {
             min_db,
             max_db,
             track_rms_db,
+            user_vol_gain,
         );
         let old = f32::from_bits(
             self.win_comp_db_bits
@@ -466,6 +473,9 @@ impl Player {
         self.shared
             .volume_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
+        if self.shared.recompute_compensation() {
+            self.shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+        }
     }
 
     pub fn muted(&self) -> bool {
@@ -474,6 +484,9 @@ impl Player {
 
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
+        if self.shared.recompute_compensation() {
+            self.shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+        }
     }
 
     pub fn mode(&self) -> PlayMode {
