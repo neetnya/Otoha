@@ -138,7 +138,7 @@ fn default_safe_ceiling() -> i32 {
     15
 }
 fn default_ceiling_ref_db() -> i32 {
-    90
+    96
 }
 
 /// 持久化配置（字段名沿用旧 WPF 版 library.json，可直接复用现有曲库文件）。
@@ -159,7 +159,7 @@ pub struct Config {
     /// 未配置过的新音频设备的默认 Windows 音量上限（1~100，默认 15%，超过后由软件反向抵消）。
     #[serde(default = "default_safe_ceiling")]
     pub default_new_device_ceiling: i32,
-    /// 上限公式「ref_db × 上限% = 最大入耳响度」的基准响度（dB，默认 90，范围 60~110）。
+    /// 上限公式「ref_db × 上限% = 最大入耳响度」的基准响度（dB，默认 96，范围 60~110）。
     #[serde(default = "default_ceiling_ref_db")]
     pub ceiling_ref_db: i32,
     /// 按 Windows WASAPI 设备 ID 记录的系统音量上限百分比（1~100，100 表示不限制）。
@@ -222,7 +222,7 @@ impl Default for Config {
             play_mode: 0,
             log_volume_curve: true,
             default_new_device_ceiling: 15,
-            ceiling_ref_db: 90,
+            ceiling_ref_db: 96,
             device_ceilings: HashMap::new(),
             device_ceiling_dbs: HashMap::new(),
             device_names: HashMap::new(),

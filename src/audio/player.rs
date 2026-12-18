@@ -152,8 +152,9 @@ impl SharedState {
         if raw_rms.is_finite() {
             raw_rms.clamp(-60.0, 0.0)
         } else {
-            // 未扫描曲目按保守 100 dB（-7 dBFS）估算，防止爆耳
-            dsp::spl_db_to_dbfs(100)
+            // 未扫描曲目按略高于当前基准（+2 dB，上限 100 dB）保守估算，兼顾防爆耳与扫完回填时的平滑度
+            let ref_db = self.ceiling_ref_db.load(Ordering::Relaxed).clamp(60, 110);
+            dsp::spl_db_to_dbfs((ref_db + 2).min(100))
         }
     }
 

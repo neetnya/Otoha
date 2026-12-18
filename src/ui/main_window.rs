@@ -3530,7 +3530,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
         a.sync_audio_protection();
         a.save_config();
         let tip = if pct < 100 {
-            format!("「{dev_name}」已封顶在系统 {pct}%（拉高系统音量也不会更响）")
+            format!("「{dev_name}」已封顶在 {ref_db} dB × 系统 {pct}%（超限自动反向抵消）")
         } else {
             format!("「{dev_name}」已解除音量上限")
         };
@@ -3569,7 +3569,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
             }
         }
         CMD_PROTECT_REF_DB => {
-            let prompt_msg = "设置上限公式「基准 dB × 上限% = 最大入耳响度」的基准响度（60 ~ 110 dB）：\n默认 90 dB；调高基准会放宽上限，调低基准会更保守。";
+            let prompt_msg = "设置上限公式「基准 dB × 上限% = 最大入耳响度」的基准响度（60 ~ 110 dB）：\n默认 96 dB；调高基准会放宽上限，调低基准会更保守。";
             if let Some(val) =
                 dialogs::prompt(hwnd, "上限基准响度", prompt_msg, &ref_db.to_string())
             {

@@ -10,9 +10,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-/// 默认上限基准响度（90 dB SPL ≈ -17.0 dBFS RMS）。
+/// 默认上限基准响度（96 dB SPL ≈ -11.0 dBFS RMS，贴合现代流行/ACG 曲库常见响度）。
 /// 设定上限 X% 的物理含义为“入耳最大响度不超过 ref_db 曲目在 Windows X% 下的响度”。
-pub const DEFAULT_CEILING_REF_DB: i32 = 90;
+pub const DEFAULT_CEILING_REF_DB: i32 = 96;
 const NOISE_GATE_RMS_DB: f32 = -50.0;
 
 /// 将 ReplayGain/MP3Gain 标尺的 dB（89 dB ↔ -18 dBFS，90 dB ↔ -17 dBFS，100 dB ↔ -7 dBFS）
