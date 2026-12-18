@@ -3383,6 +3383,9 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
             .current_device()
             .or_else(wasapi_out::default_device_info);
         let live_vol = wasapi_out::default_device_volume();
+        if let Some(v) = live_vol {
+            a.player.refresh_windows_volume(v);
+        }
         let win_pct = live_vol
             .map(|v| (v.scalar * 100.0).round().clamp(0.0, 100.0) as i32)
             .or_else(|| a.player.windows_volume_percent());
@@ -3402,7 +3405,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
 
         let status_right = match win_pct {
             Some(w) if a.player.is_actively_capping() => format!(
-                "系统 {w}% (抵消 {:.0}dB)",
+                "系统 {w}% (抵消 {:.1}dB)",
                 a.player.active_compensation_db()
             ),
             Some(w) => format!("系统 {w}%"),
@@ -3483,7 +3486,9 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
 
     if cmd == CMD_PROTECT_LOCK_CURRENT {
         if let Some(w) = win_pct {
-            new_device_ceiling = Some((w.clamp(1, 100), win_db));
+            // 系统音量为 0% 时不把 0% 对应的 min_db 错当成 1% 的标定 dB
+            let calibrated = if w >= 1 { win_db } else { None };
+            new_device_ceiling = Some((w.clamp(1, 100), calibrated));
         }
     } else if cmd == CMD_PROTECT_CEILING_100 {
         new_device_ceiling = Some((100, None));

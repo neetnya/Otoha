@@ -370,6 +370,13 @@ impl Player {
         }
     }
 
+    /// 由 UI 在打开护耳菜单前同步一次实时 Windows 音量，确保补偿显示与当前系统音量零滞后一致。
+    pub fn refresh_windows_volume(&self, vol: WindowsVolumeState) {
+        if self.shared.update_windows_volume(vol) {
+            self.shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
+        }
+    }
+
     pub fn sync_protection_config(
         &self,
         device_ceilings: HashMap<String, i32>,
