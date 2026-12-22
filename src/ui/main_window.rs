@@ -819,9 +819,9 @@ impl MainWindow {
         let was_current = self.config.current_group_id.as_deref() == Some(group_id);
         self.config.groups.remove(idx);
         if was_current {
-            self.stop_playback_and_clear_ui(true);
+            self.stop_playback_and_clear_ui(false);
             self.config.current_group_id = Some(self.config.groups[0].id.clone());
-            self.apply_current_group(false);
+            self.apply_current_group(true);
         }
         self.save_config();
     }
