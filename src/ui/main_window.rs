@@ -114,7 +114,7 @@ const CMD_PROTECT_CEILING_100: u32 = 6608;
 const CMD_PROTECT_CEILING_CUSTOM: u32 = 6609;
 const CMD_PROTECT_DEFAULT_CEILING: u32 = 6610;
 const CMD_PROTECT_LOG_CURVE: u32 = 6613;
-const CMD_PROTECT_REF_DB: u32 = 6614;
+const CMD_PROTECT_REF_LUFS: u32 = 6614;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptionBtn {
@@ -328,7 +328,7 @@ impl MainWindow {
                 config.device_ceilings.clone(),
                 config.device_ceiling_dbs.clone(),
                 config.default_new_device_ceiling,
-                config.ceiling_ref_db,
+                config.ceiling_ref_lufs,
                 config.log_volume_curve,
             );
 
@@ -1181,7 +1181,7 @@ impl MainWindow {
         let mut paths = Vec::new();
         for g in &self.config.groups {
             for t in &g.tracks {
-                if !t.metadata_loaded || (!t.loudness_analyzed && t.loudness_rms_db.is_none()) {
+                if !t.metadata_loaded || (!t.loudness_lufs_analyzed && t.loudness_lufs.is_none()) {
                     paths.push(t.path.clone());
                 }
             }
@@ -1202,37 +1202,37 @@ impl MainWindow {
         let mut list_updates: HashMap<String, (f64, i32)> = HashMap::with_capacity(batch.len());
         for item in &batch {
             let key = item.path.to_lowercase();
-            by_path.insert(key.clone(), (item.duration, item.has_lyrics, item.loudness_rms_db));
+            by_path.insert(key.clone(), (item.duration, item.has_lyrics, item.loudness_lufs));
             list_updates.insert(key, (item.duration, item.has_lyrics));
         }
 
         for g in &mut self.config.groups {
             for t in &mut g.tracks {
-                if let Some(&(duration, has_lyrics, rms_db)) = by_path.get(&t.path.to_lowercase()) {
+                if let Some(&(duration, has_lyrics, lufs)) = by_path.get(&t.path.to_lowercase()) {
                     t.duration = duration;
                     t.has_lyrics = has_lyrics;
-                    if rms_db.is_some() {
-                        t.loudness_rms_db = rms_db;
+                    if lufs.is_some() {
+                        t.loudness_lufs = lufs;
                     }
-                    t.loudness_analyzed = true;
+                    t.loudness_lufs_analyzed = true;
                     t.metadata_loaded = true;
                 }
             }
         }
         for t in &mut self.view {
-            if let Some(&(duration, has_lyrics, rms_db)) = by_path.get(&t.path.to_lowercase()) {
+            if let Some(&(duration, has_lyrics, lufs)) = by_path.get(&t.path.to_lowercase()) {
                 t.duration = duration;
                 t.has_lyrics = has_lyrics;
-                if rms_db.is_some() {
-                    t.loudness_rms_db = rms_db;
+                if lufs.is_some() {
+                    t.loudness_lufs = lufs;
                 }
-                t.loudness_analyzed = true;
+                t.loudness_lufs_analyzed = true;
                 t.metadata_loaded = true;
             }
         }
         if let Some(ref active) = self.active_track_path {
-            if let Some(&(_, _, Some(rms))) = by_path.get(&active.to_lowercase()) {
-                self.player.set_track_rms_db(Some(rms));
+            if let Some(&(_, _, Some(lufs))) = by_path.get(&active.to_lowercase()) {
+                self.player.set_track_lufs(Some(lufs));
             }
         }
         self.list_pane.update_track_metadata_batch(&list_updates);
@@ -1252,16 +1252,16 @@ impl MainWindow {
     // 播放控制
     // ------------------------------------------------------------------
 
-    fn track_rms_db(&self, path: &str) -> Option<f32> {
+    fn track_lufs(&self, path: &str) -> Option<f32> {
         if let Some(t) = self.view.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
-            if t.loudness_rms_db.is_some() {
-                return t.loudness_rms_db;
+            if t.loudness_lufs.is_some() {
+                return t.loudness_lufs;
             }
         }
         for g in &self.config.groups {
             if let Some(t) = g.tracks.iter().find(|t| t.path.eq_ignore_ascii_case(path)) {
-                if t.loudness_rms_db.is_some() {
-                    return t.loudness_rms_db;
+                if t.loudness_lufs.is_some() {
+                    return t.loudness_lufs;
                 }
             }
         }
@@ -1294,8 +1294,8 @@ impl MainWindow {
         }
         self.list_pane.set_playing_path(Some(path.to_string()));
         self.load_lyrics_async(path);
-        let rms_db = self.track_rms_db(path);
-        self.player.play(path.to_string(), 0.0, rms_db);
+        let lufs = self.track_lufs(path);
+        self.player.play(path.to_string(), 0.0, lufs);
         self.invalidate();
     }
 
@@ -1895,8 +1895,8 @@ impl MainWindow {
         }
 
         self.active_track_path = Some(last_path.clone());
-        let rms_db = self.track_rms_db(&last_path);
-        self.player.load(last_path.clone(), last_pos, rms_db);
+        let lufs = self.track_lufs(&last_path);
+        self.player.load(last_path.clone(), last_pos, lufs);
         self.current_index = self.index_of_path(&last_path);
         self.last_known_position = last_pos;
         self.playback_ended = false;
@@ -2052,7 +2052,7 @@ impl MainWindow {
             self.config.device_ceilings.clone(),
             self.config.device_ceiling_dbs.clone(),
             self.config.default_new_device_ceiling,
-            self.config.ceiling_ref_db,
+            self.config.ceiling_ref_lufs,
             self.config.log_volume_curve,
         );
         self.bottom_bar.set_device_ceiling(
@@ -3376,7 +3376,7 @@ fn drain_deferred_actions(app: &Rc<RefCell<MainWindow>>) {
 }
 
 fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy: i32) {
-    let (hwnd, dev, dev_name, win_pct, win_db, active_ceiling, default_ceiling, ref_db, items) = {
+    let (hwnd, dev, dev_name, win_pct, win_db, active_ceiling, default_ceiling, ref_lufs, items) = {
         let a = app.borrow();
         let dev = a
             .player
@@ -3455,8 +3455,8 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
             format!("新设备默认上限（当前 {}%）…", a.config.default_new_device_ceiling),
         ));
         items.push(MenuItemSpec::action(
-            CMD_PROTECT_REF_DB,
-            format!("上限基准响度（当前 {} dB）…", a.config.ceiling_ref_db),
+            CMD_PROTECT_REF_LUFS,
+            format!("上限基准响度（当前 {:.1} LUFS）…", a.config.ceiling_ref_lufs),
         ));
         items.push(MenuItemSpec::Separator);
         items.push(MenuItemSpec::action_checked(
@@ -3473,7 +3473,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
             win_db,
             active_ceiling,
             a.config.default_new_device_ceiling,
-            a.config.ceiling_ref_db,
+            a.config.ceiling_ref_lufs,
             items,
         )
     };
@@ -3494,7 +3494,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
         new_device_ceiling = Some((100, None));
     } else if cmd == CMD_PROTECT_CEILING_CUSTOM {
         let prompt_msg = format!(
-            "为「{dev_name}」设置最大入耳上限（1 ~ 100，按 {ref_db} dB × X% 计算）：\n轻歌可拉高系统音量直到触及此天花板；达到后继续调高系统音量不会更响。"
+            "为「{dev_name}」设置最大入耳上限（1 ~ 100，按 {ref_lufs:.1} LUFS × X% 计算）：\n轻歌可拉高系统音量直到触及此天花板；达到后继续调高系统音量不会更响。"
         );
         let Some(val) = dialogs::prompt(
             hwnd,
@@ -3535,7 +3535,7 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
         a.sync_audio_protection();
         a.save_config();
         let tip = if pct < 100 {
-            format!("「{dev_name}」已封顶在 {ref_db} dB × 系统 {pct}%（超限自动反向抵消）")
+            format!("「{dev_name}」已封顶在 {ref_lufs:.1} LUFS × 系统 {pct}%（超限自动反向抵消）")
         } else {
             format!("「{dev_name}」已解除音量上限")
         };
@@ -3573,33 +3573,39 @@ fn run_audio_protection_menu_deferred(app: &Rc<RefCell<MainWindow>>, sx: i32, sy
                 }
             }
         }
-        CMD_PROTECT_REF_DB => {
-            let prompt_msg = "设置上限公式「基准 dB × 上限% = 最大入耳响度」的基准响度（60 ~ 110 dB）：\n默认 96 dB；调高基准会放宽上限，调低基准会更保守。";
-            if let Some(val) =
-                dialogs::prompt(hwnd, "上限基准响度", prompt_msg, &ref_db.to_string())
-            {
-                let cleaned = val
-                    .trim()
-                    .trim_end_matches("dB")
+        CMD_PROTECT_REF_LUFS => {
+            let prompt_msg = "设置上限公式「基准 LUFS × 上限% = 最大入耳响度」的基准响度（-40 ~ 0 LUFS）：\n默认 -14.0 LUFS（RG 2.0 标称基准为 -18.0 LUFS）；数值越大（越接近 0）上限越宽，越小越保守。";
+            let initial = format!("{ref_lufs:.1}");
+            if let Some(val) = dialogs::prompt(hwnd, "上限基准响度 (LUFS)", prompt_msg, &initial) {
+                let trimmed = val.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let stripped = lower
+                    .trim_end_matches("lufs")
+                    .trim_end_matches("lkfs")
+                    .trim_end_matches("lu")
                     .trim_end_matches("db")
-                    .trim_end_matches("DB")
                     .trim();
-                match cleaned.parse::<i32>() {
-                    Ok(n) if (60..=110).contains(&n) => {
+                match stripped.parse::<f32>() {
+                    Ok(v) if v.is_finite() && (-40.0..=0.0).contains(&v) => {
+                        let rounded = (v * 10.0).round() / 10.0;
                         let mut a = app.borrow_mut();
                         if !a.destroyed {
-                            a.config.ceiling_ref_db = n;
+                            a.config.ceiling_ref_lufs = rounded;
                             a.sync_audio_protection();
                             a.save_config();
                             a.list_pane.flash_status(format!(
-                                "上限基准响度已设为 {n} dB（按 {n} dB × 上限% 封顶）"
+                                "上限基准响度已设为 {rounded:.1} LUFS（按 {rounded:.1} LUFS × 上限% 封顶）"
                             ));
                             a.relayout();
                             a.invalidate();
                         }
                     }
                     _ => {
-                        dialogs::show_info(hwnd, "输入无效", "请输入 60 到 110 之间的整数。");
+                        dialogs::show_info(
+                            hwnd,
+                            "输入无效",
+                            "请输入 -40 到 0 之间的数值（例如 -14 或 -18）。",
+                        );
                     }
                 }
             }

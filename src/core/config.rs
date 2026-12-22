@@ -10,6 +10,7 @@ use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
+use crate::audio::dsp;
 use crate::core::{log, paths};
 use crate::models::group::Group;
 use crate::models::sorter;
@@ -137,8 +138,8 @@ fn default_dl_scale() -> f64 {
 fn default_safe_ceiling() -> i32 {
     15
 }
-fn default_ceiling_ref_db() -> i32 {
-    96
+fn default_ceiling_ref_lufs_sentinel() -> f32 {
+    f32::NAN
 }
 
 /// 持久化配置（字段名沿用旧 WPF 版 library.json，可直接复用现有曲库文件）。
@@ -159,9 +160,12 @@ pub struct Config {
     /// 未配置过的新音频设备的默认 Windows 音量上限（1~100，默认 15%，超过后由软件反向抵消）。
     #[serde(default = "default_safe_ceiling")]
     pub default_new_device_ceiling: i32,
-    /// 上限公式「ref_db × 上限% = 最大入耳响度」的基准响度（dB，默认 96，范围 60~110）。
-    #[serde(default = "default_ceiling_ref_db")]
-    pub ceiling_ref_db: i32,
+    /// 上限公式「ref_lufs × 上限% = 最大入耳响度」的基准响度（LUFS，默认 -14.0，范围 -40.0 ~ 0.0）。
+    #[serde(default = "default_ceiling_ref_lufs_sentinel")]
+    pub ceiling_ref_lufs: f32,
+    /// 兼容旧版 `CeilingRefDb`（60~110 dB SPL），仅用于反序列化迁移，不再写出。
+    #[serde(default, rename = "CeilingRefDb", skip_serializing)]
+    legacy_ceiling_ref_db: Option<i32>,
     /// 按 Windows WASAPI 设备 ID 记录的系统音量上限百分比（1~100，100 表示不限制）。
     #[serde(default)]
     pub device_ceilings: HashMap<String, i32>,
@@ -222,7 +226,8 @@ impl Default for Config {
             play_mode: 0,
             log_volume_curve: true,
             default_new_device_ceiling: 15,
-            ceiling_ref_db: 96,
+            ceiling_ref_lufs: dsp::DEFAULT_CEILING_REF_LUFS,
+            legacy_ceiling_ref_db: None,
             device_ceilings: HashMap::new(),
             device_ceiling_dbs: HashMap::new(),
             device_names: HashMap::new(),
@@ -297,7 +302,20 @@ impl Config {
         self.volume_percent = self.volume_percent.clamp(0, 100);
         self.play_mode = self.play_mode.clamp(0, 2);
         self.default_new_device_ceiling = self.default_new_device_ceiling.clamp(1, 100);
-        self.ceiling_ref_db = self.ceiling_ref_db.clamp(60, 110);
+        if !self.ceiling_ref_lufs.is_finite() {
+            self.ceiling_ref_lufs = match self.legacy_ceiling_ref_db.take() {
+                Some(db) => dsp::legacy_spl_db_to_lufs(db),
+                None => dsp::DEFAULT_CEILING_REF_LUFS,
+            };
+        } else {
+            self.legacy_ceiling_ref_db = None;
+        }
+        self.ceiling_ref_lufs = (self
+            .ceiling_ref_lufs
+            .clamp(dsp::MIN_CEILING_REF_LUFS, dsp::MAX_CEILING_REF_LUFS)
+            * 10.0)
+            .round()
+            / 10.0;
         for v in self.device_ceilings.values_mut() {
             *v = (*v).clamp(1, 100);
         }

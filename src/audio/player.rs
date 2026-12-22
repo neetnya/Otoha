@@ -44,13 +44,13 @@ enum Command {
     Play {
         path: String,
         start_seconds: f64,
-        track_rms_db: Option<f32>,
+        track_lufs: Option<f32>,
         generation: u64,
     },
     Load {
         path: String,
         start_seconds: f64,
-        track_rms_db: Option<f32>,
+        track_lufs: Option<f32>,
         generation: u64,
     },
     Pause,
@@ -76,14 +76,14 @@ struct SharedState {
     active_ceiling_percent: AtomicI32,
     active_ceiling_db_bits: AtomicU32, // f32::NAN 表示按曲线估算，有限值表示精确标定 dB
     default_new_device_ceiling: AtomicI32,
-    ceiling_ref_db: AtomicI32,         // 上限基准响度（默认 90 dB）
+    ceiling_ref_lufs_bits: AtomicU32,  // 上限基准响度（LUFS，默认 -14.0）
     win_vol_scalar_bits: AtomicU32,    // 当前 Windows 系统音量标量 (0.0~1.0, NAN 表示未知)
     win_vol_db_bits: AtomicU32,        // 当前 Windows 系统音量实际 dB
     win_vol_min_db_bits: AtomicU32,
     win_vol_max_db_bits: AtomicU32,
     win_comp_db_bits: AtomicU32,       // 当前生效的稳态反向抵消衰减 dB (<= 0.0)
     log_volume_curve: AtomicBool,
-    track_rms_db_bits: AtomicU32, // f32::NAN 表示尚未扫描
+    track_lufs_bits: AtomicU32, // f32::NAN 表示尚未扫描
 
     device_ceilings: Mutex<HashMap<String, i32>>,
     device_ceiling_dbs: Mutex<HashMap<String, f32>>,
@@ -108,14 +108,14 @@ impl SharedState {
             active_ceiling_percent: AtomicI32::new(15),
             active_ceiling_db_bits: AtomicU32::new(f32::NAN.to_bits()),
             default_new_device_ceiling: AtomicI32::new(15),
-            ceiling_ref_db: AtomicI32::new(dsp::DEFAULT_CEILING_REF_DB),
+            ceiling_ref_lufs_bits: AtomicU32::new(dsp::DEFAULT_CEILING_REF_LUFS.to_bits()),
             win_vol_scalar_bits: AtomicU32::new(f32::NAN.to_bits()),
             win_vol_db_bits: AtomicU32::new(0.0f32.to_bits()),
             win_vol_min_db_bits: AtomicU32::new((-65.25f32).to_bits()),
             win_vol_max_db_bits: AtomicU32::new(0.0f32.to_bits()),
             win_comp_db_bits: AtomicU32::new(0.0f32.to_bits()),
             log_volume_curve: AtomicBool::new(true),
-            track_rms_db_bits: AtomicU32::new(f32::NAN.to_bits()),
+            track_lufs_bits: AtomicU32::new(f32::NAN.to_bits()),
             device_ceilings: Mutex::new(HashMap::new()),
             device_ceiling_dbs: Mutex::new(HashMap::new()),
             current_device: Mutex::new(None),
@@ -149,20 +149,28 @@ impl SharedState {
         }
     }
 
-    fn current_track_rms_db(&self) -> f32 {
-        let raw_rms = f32::from_bits(self.track_rms_db_bits.load(Ordering::Relaxed));
-        if raw_rms.is_finite() {
-            raw_rms.clamp(-60.0, 0.0)
+    fn current_ceiling_ref_lufs(&self) -> f32 {
+        let v = f32::from_bits(self.ceiling_ref_lufs_bits.load(Ordering::Relaxed));
+        if v.is_finite() {
+            v.clamp(dsp::MIN_CEILING_REF_LUFS, dsp::MAX_CEILING_REF_LUFS)
         } else {
-            // 未扫描曲目按略高于当前基准（+2 dB，上限 100 dB）保守估算，兼顾防爆耳与扫完回填时的平滑度
-            let ref_db = self.ceiling_ref_db.load(Ordering::Relaxed).clamp(60, 110);
-            dsp::spl_db_to_dbfs((ref_db + 2).min(100))
+            dsp::DEFAULT_CEILING_REF_LUFS
+        }
+    }
+
+    fn current_track_lufs(&self) -> f32 {
+        let raw_lufs = f32::from_bits(self.track_lufs_bits.load(Ordering::Relaxed));
+        if raw_lufs.is_finite() {
+            raw_lufs.clamp(-60.0, 0.0)
+        } else {
+            // 未扫描曲目按略高于当前基准（+2 LU，上限 -7.0 LUFS）保守估算，兼顾防爆耳与扫完回填时的平滑度
+            (self.current_ceiling_ref_lufs() + 2.0).min(-7.0)
         }
     }
 
     fn recompute_compensation(&self) -> bool {
         let ceiling_pct = self.active_ceiling_percent.load(Ordering::Relaxed).clamp(1, 100);
-        let ceiling_ref_db = self.ceiling_ref_db.load(Ordering::Relaxed).clamp(60, 110);
+        let ceiling_ref_lufs = self.current_ceiling_ref_lufs();
         let win_scalar = f32::from_bits(self.win_vol_scalar_bits.load(Ordering::Relaxed));
         if !win_scalar.is_finite() || ceiling_pct >= 100 {
             let old = f32::from_bits(
@@ -191,7 +199,7 @@ impl SharedState {
             }
         }
 
-        let track_rms_db = self.current_track_rms_db();
+        let track_lufs = self.current_track_lufs();
         let user_vol_gain = if self.muted.load(Ordering::Relaxed) {
             0.0
         } else {
@@ -200,7 +208,7 @@ impl SharedState {
         };
         let comp_db = dsp::compute_windows_compensation_db(
             ceiling_pct,
-            ceiling_ref_db,
+            ceiling_ref_lufs,
             if exact_db.is_finite() {
                 Some(exact_db)
             } else {
@@ -209,7 +217,7 @@ impl SharedState {
             win_db,
             min_db,
             max_db,
-            track_rms_db,
+            track_lufs,
             user_vol_gain,
         );
         let old = f32::from_bits(
@@ -275,7 +283,7 @@ impl SharedState {
             .store(0.0f64.to_bits(), Ordering::Relaxed);
         self.duration_bits
             .store(0.0f64.to_bits(), Ordering::Relaxed);
-        self.track_rms_db_bits
+        self.track_lufs_bits
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         if let Ok(mut g) = self.current_path.lock() {
             *g = None;
@@ -382,7 +390,7 @@ impl Player {
         device_ceilings: HashMap<String, i32>,
         device_ceiling_dbs: HashMap<String, f32>,
         default_new_device_ceiling: i32,
-        ceiling_ref_db: i32,
+        ceiling_ref_lufs: f32,
         log_volume_curve: bool,
     ) {
         let def_c = default_new_device_ceiling.clamp(1, 100);
@@ -390,9 +398,14 @@ impl Player {
             .shared
             .default_new_device_ceiling
             .swap(def_c, Ordering::SeqCst);
+        let ref_lufs = if ceiling_ref_lufs.is_finite() {
+            ceiling_ref_lufs.clamp(dsp::MIN_CEILING_REF_LUFS, dsp::MAX_CEILING_REF_LUFS)
+        } else {
+            dsp::DEFAULT_CEILING_REF_LUFS
+        };
         self.shared
-            .ceiling_ref_db
-            .store(ceiling_ref_db.clamp(60, 110), Ordering::SeqCst);
+            .ceiling_ref_lufs_bits
+            .store(ref_lufs.to_bits(), Ordering::SeqCst);
         self.shared
             .log_volume_curve
             .store(log_volume_curve, Ordering::Relaxed);
@@ -481,10 +494,10 @@ impl Player {
         let _ = self.shared.recompute_compensation();
     }
 
-    pub fn set_track_rms_db(&self, rms_db: Option<f32>) {
-        let r = rms_db.filter(|v| v.is_finite()).unwrap_or(f32::NAN);
+    pub fn set_track_lufs(&self, lufs: Option<f32>) {
+        let r = lufs.filter(|v| v.is_finite()).unwrap_or(f32::NAN);
         self.shared
-            .track_rms_db_bits
+            .track_lufs_bits
             .store(r.to_bits(), Ordering::Relaxed);
         if self.shared.recompute_compensation() {
             self.shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
@@ -556,7 +569,7 @@ impl Player {
         self.shared.mode.store(mode as u8, Ordering::Relaxed);
     }
 
-    pub fn play(&self, path: String, start_seconds: f64, track_rms_db: Option<f32>) {
+    pub fn play(&self, path: String, start_seconds: f64, track_lufs: Option<f32>) {
         let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = if start_seconds.is_finite() {
             start_seconds.max(0.0)
@@ -572,12 +585,12 @@ impl Player {
         let _ = self.tx.send(Command::Play {
             path,
             start_seconds: start,
-            track_rms_db,
+            track_lufs,
             generation: gen,
         });
     }
 
-    pub fn load(&self, path: String, start_seconds: f64, track_rms_db: Option<f32>) {
+    pub fn load(&self, path: String, start_seconds: f64, track_lufs: Option<f32>) {
         let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = if start_seconds.is_finite() {
             start_seconds.max(0.0)
@@ -596,7 +609,7 @@ impl Player {
         let _ = self.tx.send(Command::Load {
             path,
             start_seconds: start,
-            track_rms_db,
+            track_lufs,
             generation: gen,
         });
     }
@@ -1045,7 +1058,7 @@ fn handle_command(
         Command::Play {
             path,
             start_seconds,
-            track_rms_db,
+            track_lufs,
             generation,
         } => {
             if generation != shared.generation.load(Ordering::SeqCst) {
@@ -1054,7 +1067,7 @@ fn handle_command(
             open_track(
                 &path,
                 start_seconds,
-                track_rms_db,
+                track_lufs,
                 true,
                 generation,
                 monitor,
@@ -1070,7 +1083,7 @@ fn handle_command(
         Command::Load {
             path,
             start_seconds,
-            track_rms_db,
+            track_lufs,
             generation,
         } => {
             if generation != shared.generation.load(Ordering::SeqCst) {
@@ -1079,7 +1092,7 @@ fn handle_command(
             open_track(
                 &path,
                 start_seconds,
-                track_rms_db,
+                track_lufs,
                 false,
                 generation,
                 monitor,
@@ -1100,7 +1113,7 @@ fn handle_command(
 fn open_track(
     path: &str,
     start_seconds: f64,
-    track_rms_db: Option<f32>,
+    track_lufs: Option<f32>,
     auto_play: bool,
     generation: u64,
     monitor: &mut DeviceMonitor,
@@ -1120,9 +1133,9 @@ fn open_track(
     *active_path = None;
     *active_generation = generation;
 
-    // 停掉旧曲目后再切新曲目 RMS，避免污染上一首尾音或被过期命令误改
-    let rms_bits = track_rms_db.filter(|v| v.is_finite()).unwrap_or(f32::NAN).to_bits();
-    shared.track_rms_db_bits.store(rms_bits, Ordering::Relaxed);
+    // 停掉旧曲目后再切新曲目 LUFS，避免污染上一首尾音或被过期命令误改
+    let lufs_bits = track_lufs.filter(|v| v.is_finite()).unwrap_or(f32::NAN).to_bits();
+    shared.track_lufs_bits.store(lufs_bits, Ordering::Relaxed);
     if shared.recompute_compensation() {
         shared.post_ui(WM_APP_AUDIO_DEVICE_CHANGED);
     }

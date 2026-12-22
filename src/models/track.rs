@@ -32,12 +32,12 @@ pub struct Track {
     pub added_order: i32,
     #[serde(default = "default_has_lyrics")]
     pub has_lyrics: i32,
-    /// 后台分析缓存的曲目原始门控 RMS（dBFS，100 dB 基准约 -7 dBFS）；仅只读用于按“ref_db × 上限%”封顶。
+    /// 后台分析缓存的曲目 ReplayGain 2.0 / EBU R128 响度（LUFS）；仅只读用于按“ref_lufs × 上限%”封顶。
     #[serde(default)]
-    pub loudness_rms_db: Option<f32>,
-    /// 是否已完成过响度测算尝试（避免损坏/静音/不支持文件每次启动重复重扫）。
+    pub loudness_lufs: Option<f32>,
+    /// 是否已完成过 LUFS 响度测算尝试（避免损坏/静音/不支持文件每次启动重复重扫，也用于触发旧版 RMS 缓存自动迁移）。
     #[serde(default)]
-    pub loudness_analyzed: bool,
+    pub loudness_lufs_analyzed: bool,
 }
 
 impl Track {
@@ -116,8 +116,8 @@ impl Track {
             metadata_loaded: false,
             added_order,
             has_lyrics: -1,
-            loudness_rms_db: None,
-            loudness_analyzed: false,
+            loudness_lufs: None,
+            loudness_lufs_analyzed: false,
         }
     }
 }

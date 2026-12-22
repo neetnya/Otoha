@@ -22,7 +22,7 @@ pub struct FilledMetadata {
     pub path: String,
     pub duration: f64,
     pub has_lyrics: i32,
-    pub loudness_rms_db: Option<f32>,
+    pub loudness_lufs: Option<f32>,
 }
 
 struct QueueState {
@@ -156,14 +156,14 @@ fn worker_loop(shared: Arc<Shared>) {
         };
 
         let p = Path::new(&path);
-        let (duration, loudness_rms_db) = if p.exists() {
+        let (duration, loudness_lufs) = if p.exists() {
             if let Some(probe) = dsp::probe_track_audio(p) {
                 let dur = if probe.duration > 0.0 {
                     probe.duration
                 } else {
                     scanner::probe_duration(p)
                 };
-                (dur, probe.rms_db)
+                (dur, probe.lufs)
             } else {
                 (scanner::probe_duration(p), None)
             }
@@ -191,7 +191,7 @@ fn worker_loop(shared: Arc<Shared>) {
                 path,
                 duration,
                 has_lyrics,
-                loudness_rms_db,
+                loudness_lufs,
             });
         }
 
